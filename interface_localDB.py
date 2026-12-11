@@ -29,29 +29,17 @@ from local_db_shared import (
     getLookup_exchange,
     sqlite_connection,
 )
+from table_identity import (
+    classify_symbol,
+    futures_table,
+    parse_table,
+    price_history_table,
+)
 
 """ Global vars """
 dbname_index = config.dbname_stock
 
 index_list = config._indexList # global reference list of index symbols, this is some janky ass shit .... 
-
-def _constructTableName(symbol, interval):
-    """
-    constructs the appropriate tablename to call local DB 
-
-    Params
-    ===========
-    symbol - [str]
-    interval - [str] 
-
-    """
-    type_ = 'stock'
-    if symbol.upper() in index_list:
-        type_ = 'index'
-
-    tableName = symbol+'_'+type_+'_'+interval
-
-    return tableName
 
 def _removeDuplicates(tablename, conn=None):
     """
@@ -104,6 +92,9 @@ def _getLastUpdateDate(row, conn):
     return maxtime
 
 def _update_symbol_metadata(conn, tableName, type='future', earliestTimestamp=None, numMissingDays=None):
+    identity = parse_table(tableName)
+    if identity is None:
+        raise ValueError(f"Cannot parse table identity from {tableName!r}")
     is_future = (type == 'future')
 
     # 1) Read earliest record metadata from the symbol history table.
@@ -122,9 +113,9 @@ def _update_symbol_metadata(conn, tableName, type='future', earliestTimestamp=No
         minDate_symbolHistory = pd.DataFrame(columns=['MIN(date)', 'symbol', 'interval', 'lastTradeDate'])
         minDate_symbolHistory.loc[0] = [
             datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
-            tableName.split('_')[0],
-            tableName.split('_')[2],
-            tableName.split('_')[1] if is_future else ''
+            identity.symbol,
+            identity.interval,
+            (identity.expiry or '') if is_future else ''
         ]
 
     # 2) Normalize datatypes/formatting once.
@@ -235,6 +226,9 @@ def _update_symbol_metadata(conn, tableName, type='future', earliestTimestamp=No
 
 
 def _update_symbol_metadata_old(conn, tableName, type='future', earliestTimestamp=None, numMissingDays=None):
+    identity = parse_table(tableName)
+    if identity is None:
+        raise ValueError(f"Cannot parse table identity from {tableName!r}")
     # get the earliest record date as per the db 
     try:
         if type == 'future':
@@ -246,7 +240,7 @@ def _update_symbol_metadata_old(conn, tableName, type='future', earliestTimestam
         # table doesn't exist which means there is no history and we can set the earliest record date to the current date
         print(f"{datetime.datetime.now().strftime('%H:%M:%S')}: No existing records found for {tableName}. Setting earliest record date to current date.")
         minDate_symbolHistory = pd.DataFrame(columns=['MIN(date)', 'symbol', 'interval', 'lastTradeDate'])
-        minDate_symbolHistory.loc[0] = [datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S'), tableName.split('_')[0], tableName.split('_')[2], tableName.split('_')[1] if type == 'future' else '']
+        minDate_symbolHistory.loc[0] = [datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S'), identity.symbol, identity.interval, (identity.expiry or '') if type == 'future' else '']
     
     # column formatting
     minDate_symbolHistory['MIN(date)'] = pd.to_datetime(minDate_symbolHistory['MIN(date)'], format='ISO8601')
@@ -313,6 +307,9 @@ def _update_symbol_metadata_old(conn, tableName, type='future', earliestTimestam
         print('%s: [green]Done! [/green]'%(datetime.datetime.now().strftime("%H:%M:%S")))
 
 def insert_new_record_metadata(conn, tableName, type='future', earliestTimestamp=None, numMissingDays=None):
+    identity = parse_table(tableName)
+    if identity is None:
+        raise ValueError(f"Cannot parse table identity from {tableName!r}")
     # since it is a new record we will simply insert the provided metadata into the lookup table without doing any comparisons
     print('%s: Adding new record to lookup table...' % datetime.datetime.now().strftime("%H:%M:%S"))
 
@@ -330,7 +327,7 @@ def insert_new_record_metadata(conn, tableName, type='future', earliestTimestamp
         elif not isinstance(earliestTimestamp, datetime.datetime):
             print(f"Error: earliestTimestamp must be a datetime object or a string in ISO8601 format. Provided type: {type(earliestTimestamp)}")
             return
-    sql = 'INSERT INTO \'%s\' (name, symbol, interval, firstRecordDate, numMissingBusinessDays) VALUES (\'%s\', \'%s\', \'%s\', \'%s\', %s)' % (config.lookupTableName, tableName, tableName.split('_')[0], tableName.split('_')[2], earliestTimestamp, numMissingDays)
+    sql = 'INSERT INTO \'%s\' (name, symbol, interval, firstRecordDate, numMissingBusinessDays) VALUES (\'%s\', \'%s\', \'%s\', \'%s\', %s)' % (config.lookupTableName, tableName, identity.symbol, identity.interval, earliestTimestamp, numMissingDays)
     cursor = conn.cursor()
     cursor.execute(sql)
     print('%s: [green]Done! [/green]' % datetime.datetime.now().strftime("%H:%M:%S"))
@@ -532,17 +529,15 @@ def saveHistoryToDB_legacy(history, conn, earliestTimestamp='', type=''):
         datetime.datetime.now().strftime('%H:%M:%S'), history['symbol'][0],
         history['interval'][0], history['date'].min(), history['date'].max(),
     ))
-    if type != 'future':
-        type = 'index' if history['symbol'][0] in config._index else 'stock'
-
     if 'lastTradeDate' in history.columns:
-        table_name = (
-            history['symbol'][0] + '_' + history['lastTradeDate'][0] + '_'
-            + _removeSpaces(history['interval'][0])
-        )
         type = 'future'
+        table_name = futures_table(
+            history['symbol'][0], history['lastTradeDate'][0],
+            history['interval'][0],
+        )
     else:
-        table_name = history['symbol'][0] + '_' + type + '_' + history['interval'][0]
+        type = classify_symbol(history['symbol'][0])
+        table_name = price_history_table(history['symbol'][0], history['interval'][0])
 
     _append_history_without_duplicate_dates(history, conn, table_name)
     refresh_lookup_from_history(conn, table_name, type, earliestTimestamp)
@@ -573,16 +568,16 @@ def saveHistoryToDB(history, conn, earliestTimestamp=None, type=''):
     if 'interval' in history.columns:
         history['interval'] = history['interval'].apply(lambda x: x.replace(' ', ''))
 
-    ## set type to index if the symbol is in the index list 
+    ## set type to the instrument's actual type
     if 'lastTradeDate' in history.columns:
         type = 'future'
-        tableName = history['symbol'][0]+'_'+history['lastTradeDate'][0]+'_'+history['interval'][0]
+        tableName = futures_table(
+            history['symbol'][0], history['lastTradeDate'][0],
+            history['interval'][0],
+        )
     else:
-        if history['symbol'][0] in index_list:
-            type = 'index'
-        else: 
-            type='stock'
-        tableName = history['symbol'][0]+'_'+type+'_'+history['interval'][0]
+        type = classify_symbol(history['symbol'][0])
+        tableName = price_history_table(history['symbol'][0], history['interval'][0])
     print('%s: Saving %s to db, Range: %s - %s...'%(datetime.datetime.now().strftime("%H:%M:%S"), tableName, history['date'].min(), history['date'].max()))
     _append_history_without_duplicate_dates(history, conn, tableName)
     _update_symbol_metadata(conn, tableName, type=type, earliestTimestamp=earliestTimestamp)
@@ -605,9 +600,9 @@ def getPriceHistory(conn, symbol, interval, withpctChange=True, lastTradeMonth='
 
     """
     if lastTradeMonth:
-        tableName = symbol+'_'+lastTradeMonth+'_'+interval
+        tableName = futures_table(symbol, lastTradeMonth, interval)
     else:
-        tableName = _constructTableName(symbol, interval)
+        tableName = price_history_table(symbol, interval)
     sqlStatement = 'SELECT * FROM '+tableName
     pxHistory = pd.read_sql(sqlStatement, conn)
     
@@ -815,34 +810,36 @@ def construct_record_metadata(conn, table_names):
 
 def getRecords_legacy(conn):
     """Return record columns in the original interface's order and format."""
-    records = pd.DataFrame()
     table_names = pd.read_sql(
         "SELECT * FROM sqlite_master WHERE type='table' AND NOT name LIKE '00_%'",
         conn,
     )
     table_names = table_names[~table_names['name'].str.contains('_corrupt')]
-    if table_names.empty:
-        return records
-    records[['symbol', 'type/expiry', 'interval']] = table_names['name'].str.split(
-        '_', expand=True
+    identities = [
+        identity
+        for identity in (parse_table(name) for name in table_names['name'])
+        if identity is not None
+    ]
+    if not identities:
+        return pd.DataFrame()
+    records = pd.DataFrame(
+        [
+            (
+                identity.symbol,
+                identity.expiry if identity.instrument_type == 'future' else identity.instrument_type,
+                identity.interval,
+                identity.name,
+            )
+            for identity in identities
+        ],
+        columns=['symbol', 'type/expiry', 'interval', 'name'],
     )
-    records['name'] = table_names['name']
-    first, last, age = construct_record_metadata(conn, table_names['name'])
+    first, last, age = construct_record_metadata(conn, records['name'])
     records['firstRecordDate'] = records['name'].map(first)
     records['lastUpdateDate'] = records['name'].map(last)
     records['daysSinceLastUpdate'] = records['name'].map(age)
     records['interval'] = records['interval'].apply(_addspace)
     return records
-
-
-def construct_legacy_table_name(symbol, interval, lastTradeDate=''):
-    """Preserve the original interface's table-name selection."""
-    type_ = 'index' if symbol.upper() in config._index else 'stock'
-    if type_ == 'index':
-        return symbol + '_' + type_ + '_' + interval
-    if lastTradeDate:
-        return symbol + '_' + str(lastTradeDate) + '_' + interval
-    return symbol + '_stock_' + interval
 
 
 def format_price_history_legacy(pxHistory):
@@ -859,7 +856,10 @@ def format_price_history_legacy(pxHistory):
 
 def getPriceHistory_legacy(conn, symbol, interval, withpctchange=False, lastTradeDate=''):
     """Read prices with the original interface's result columns."""
-    table_name = construct_legacy_table_name(symbol, interval, lastTradeDate)
+    if lastTradeDate:
+        table_name = futures_table(symbol, lastTradeDate, interval)
+    else:
+        table_name = price_history_table(symbol, interval)
     history = getTable(conn, table_name)
     history = format_price_history_legacy(history)
     if withpctchange:
