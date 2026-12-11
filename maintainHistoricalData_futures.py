@@ -22,6 +22,7 @@ import pandas_market_calendars as xcals
 import interface_localDB as db
 import interface_ibkr as ibkr
 import checkDataIntegrity as cdi
+from table_identity import futures_table, parse_table
 
 from datetime import datetime
 from dateutil.relativedelta import relativedelta
@@ -166,7 +167,7 @@ def _updateSingleRecord(ib, symbol, expiry, interval, lookback, endDate='', curr
         # update the lookup table to reflect no records left 
         with db.sqlite_connection(dbName_futures) as conn:
             # set tablename
-            tablename = symbol+'_'+expiry+'_'+interval.replace(' ', '')
+            tablename = futures_table(symbol, str(expiry), interval)
         
             # get lookuptable
             lookupTable = db.getLookup_symbolRecords(conn)
@@ -191,6 +192,16 @@ def _updateSingleRecord(ib, symbol, expiry, interval, lookback, endDate='', curr
     print('%s: [green]Record updated, sleeping for %ss...[/green]\n'%(datetime.now().strftime('%H:%M:%S'), _defaultSleepTime/30))
     time.sleep(_defaultSleepTime/30)
         
+def _type_expiry_token_from_tablename(tablename):
+    """
+        Returns the instrument type or expiry token from a history table name.
+        Returns an empty string when the table name cannot be parsed.
+    """
+    identity = parse_table(str(tablename))
+    if identity is None:
+        return ''
+    return identity.expiry if identity.expiry is not None else identity.instrument_type
+
 def _getMissingContracts(ib, symbol, numMonths = numExpiryMonths):
     """
         returns contracts missing from the db for given symbol 
@@ -210,7 +221,7 @@ def _getMissingContracts(ib, symbol, numMonths = numExpiryMonths):
     latestRecords = latestRecords.loc[latestRecords['symbol'] == symbol].reset_index(drop=True)
 
     # add lookup column 
-    latestRecords['type/expiry'] = latestRecords['name'].apply(lambda x: '_'.join(x.split('_')[1:2]))
+    latestRecords['type/expiry'] = latestRecords['name'].apply(_type_expiry_token_from_tablename)
     
     # get contracts from ibkr 
     exchange = _get_exchange_for_symbol(symbol)
@@ -539,9 +550,18 @@ def _is_intraday_interval(interval_value):
 
 def _extract_last_trade_date_from_tablename(tablename, fallback_date=None):
     """
-        Extracts YYYYMMDD token from table name and returns date.
+        Extracts expiry date from a futures table name and returns date.
+        Supports YYYYMM (first of month) and YYYYMMDD expiries.
         Uses fallback_date when parsing fails.
     """
+    identity = parse_table(str(tablename))
+    if identity is not None and identity.instrument_type == 'future':
+        expiry_format = '%Y%m%d' if len(identity.expiry) == 8 else '%Y%m'
+        try:
+            return pd.to_datetime(identity.expiry, format=expiry_format).date()
+        except Exception:
+            pass
+
     tokens = str(tablename).split('_')
     for token in tokens:
         if re.fullmatch(r'\d{8}', token):
@@ -966,10 +986,14 @@ def update_gaps_in_pxhistory(conn, ib, ibkr_lookback_period = '5 D'):
     # update gaps for each table in the db 
     for idx, row in pxhistory_metadata.iterrows():
         tablename = row['tablename']
-        exchange = _get_exchange_for_symbol(tablename.split('_')[0])
+        identity = parse_table(str(tablename))
+        if identity is None:
+            print('%s: [red]Skipping %s: could not parse table identity[/red]'%(datetime.now().strftime('%H:%M:%S'), tablename))
+            continue
+        symbol, expiry, interval = identity.symbol, identity.expiry, identity.interval
+        exchange = _get_exchange_for_symbol(symbol)
         print('%s: [yellow]Checking gaps for %s:%s...[/yellow]'%(datetime.now().strftime('%H:%M:%S'), exchange, tablename))
         # pxHistory = db.getTable(conn, tablename)
-        symbol, expiry, interval = tablename.split('_')
 
         if symbol == 'SI':
             contract = Future(symbol=symbol, lastTradeDateOrContractMonth=expiry, exchange=exchange, currency='USD', includeExpired=True, multiplier="5000")
