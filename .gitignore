@@ -157,6 +157,7 @@ tests/
 !/test_spx_tick_*.py
 !/test_yfinance_splits.py
 !/test_stock_split_sync.py
+!/test_table_identity.py
 
 # isolated worktrees
 .worktrees/
