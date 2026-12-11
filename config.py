@@ -19,10 +19,10 @@ lookupTableName = '00-lookup_symbolRecords'
 table_name_futures_pxhistory_metadata = '00-lookup_pxhistory_metadata'
 
 #_____________________________________________________________________________________________________________ Lookup tables
-HIGH_PRIORITY_SYMBOLS = ['SPX', 'VIX', 'VIX3M', 'VVIX', 'AVGO', 'VWO', 'VEA', 'TLT', 'GLD', 'EMB', 'IEF', 'VTI', 'UVXY', 'VXX', 'SVXY']
+HIGH_PRIORITY_SYMBOLS = ['SPX', 'VIX', 'VIX3M', 'VVIX', 'AVGO', 'VWO', 'VEA', 'TLT', 'GLD', 'EMB', 'IEF', 'VTI', 'UVXY', 'VXX', 'SVXY', 'UVIX']
 intervals = ['1 min', '5 mins', '30 mins', '1 day']
-_indexList = ['GVZ', 'INDU', 'NDX', 'VIX', 'VIX3M', 'VVIX', 'SPX', 'VIX1D', 'TSX', 'NDX']
-_index = ['GVZ', 'INDU', 'NDX', 'VIX', 'VIX3M', 'VVIX', 'SPX', 'VIX1D', 'TSX', 'NDX']
+_indexList = ['GVZ', 'INDU', 'NDX', 'VIX', 'VIX3M', 'VVIX', 'SPX', 'VIX1D', 'TSX', 'NDX', 'LONGVOL']
+_index = ['GVZ', 'INDU', 'NDX', 'VIX', 'VIX3M', 'VVIX', 'SPX', 'VIX1D', 'TSX', 'NDX', 'LONGVOL']
 delisted_symbols = ['BURU']
 
 ## Lookup dicts 
