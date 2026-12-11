@@ -14,8 +14,7 @@ from collections import deque
 import config
 import re 
 
-#global list of index symbols
-_index = config._index
+from table_identity import classify_symbol
 
 # load currency lookup table from config 
 currency_mapping = config.currency_mapping
@@ -192,7 +191,7 @@ def _getHistoricalBars(ibkrObj, symbol, currency, endDate, lookback, interval, w
         exchange = 'SMART'
 
     # define contract 
-    if symbol in _index:
+    if classify_symbol(symbol) == 'index':
         contract = Index(symbol, exchange, currency)
     else:
         contract = Stock(symbol, exchange, currency) 
@@ -354,7 +353,7 @@ def getEarliestTimeStamp_m(ibkr, symbol='SPY', currency='USD', lastTradeDate=Non
         exchange = exchange_mapping[symbol]
     
     # set the contract to look for
-    if symbol in _index and not lastTradeDate:
+    if classify_symbol(symbol) == 'index' and not lastTradeDate:
         contract = Index(symbol, exchange, currency)
     elif lastTradeDate:
         contract = Future(symbol=symbol, lastTradeDateOrContractMonth=lastTradeDate, exchange=exchange, currency=currency)
@@ -418,7 +417,7 @@ def getContractDetails(ibkr, symbol, type = 'stock', currency='USD', exchange=''
         currency = currency_mapping[symbol]
     # change type to index if in index list
     if type != 'future': 
-        if symbol in _index:
+        if classify_symbol(symbol) == 'index':
             type = 'index'
     # grab contract details from IBKR 
     try:

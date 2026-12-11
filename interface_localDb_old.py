@@ -10,7 +10,6 @@ from table_identity import futures_table, price_history_table
 
 
 dbname_stocks = config.dbname_stock
-index_list = config._index
 sqlite_connection = _current.sqlite_connection
 _addspace = _current._addspace
 _removeSpaces = _current._removeSpaces

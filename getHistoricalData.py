@@ -52,7 +52,6 @@ _tickerFilepath = config.watchlist_main ## List of symbols to keep track of
 _dbName_index = config.dbname_stock ## Default DB names 
 
 intervals_index = config.intervals
-_index = config._index
 
 # load currency lookup table from config 
 currency_mapping = config.currency_mapping
@@ -362,7 +361,7 @@ def updateRecordHistory(ibkr, records, symbolsWithOutdatedData= pd.DataFrame(), 
 
         for newIndex in newlyAddedIndices['symbol']:
             # set type 
-            if newIndex in _index:
+            if classify_symbol(newIndex) == 'index':
                 type = 'index'
             else:
                 type = 'stock'
@@ -459,7 +458,7 @@ def updateRecordHistory(ibkr, records, symbolsWithOutdatedData= pd.DataFrame(), 
                 if row['symbol'] in earliestAvailableTimestamps_cache:
                     earliestTimestamp = earliestAvailableTimestamps_cache[row['symbol']]
                 else:
-                    earliestTimestamp = ib.getEarliestTimeStamp(ibkr, get_contract(symbol=row['symbol'], type='index' if row['symbol'] in _index else 'stock'))
+                    earliestTimestamp = ib.getEarliestTimeStamp(ibkr, get_contract(symbol=row['symbol'], type='index' if classify_symbol(row['symbol']) == 'index' else 'stock'))
                     earliestAvailableTimestamps_cache[row['symbol']] = earliestTimestamp
                 if not earliestTimestamp: 
                     continue 
@@ -653,7 +652,7 @@ def updatePreHistoricData(ibkr, should_yield=None):
             try:
                 symbol_earliest_ts_cache[symbol] = ib.getEarliestTimeStamp(
                     ibkr,
-                    get_contract(symbol=symbol, type='index' if symbol in _index else 'stock')
+                    get_contract(symbol=symbol, type='index' if classify_symbol(symbol) == 'index' else 'stock')
                 )
             except Exception:
                 symbol_earliest_ts_cache[symbol] = pd.NaT
@@ -971,7 +970,7 @@ def get_contract(symbol, type='stock', currency='USD', exchange=None):
     
     # change type to index if in index list
     if type != 'future': 
-        if symbol in _index:
+        if classify_symbol(symbol) == 'index':
             type = 'index'
     
     # construct contract 

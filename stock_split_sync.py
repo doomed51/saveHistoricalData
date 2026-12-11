@@ -10,12 +10,13 @@ from yfinance.exceptions import YFRateLimitError
 
 import config
 import interface_localDB as db
+from table_identity import parse_table
 from yfinance_splits import fetch_splits
 
 
 def get_candidate_symbols(conn, watchlist_path, indexes=None, delisted=None):
     """List tracked non-index symbols from the watchlist and stock tables."""
-    indexes = set(config._index if indexes is None else indexes)
+    indexes = set(config.index_symbols if indexes is None else indexes)
     delisted = set(config.delisted_symbols if delisted is None else delisted)
     with open(watchlist_path, newline="", encoding="utf-8-sig") as watchlist:
         symbols = {item.strip().upper() for item in next(csv.reader(watchlist), [])}
@@ -24,9 +25,9 @@ def get_candidate_symbols(conn, watchlist_path, indexes=None, delisted=None):
         "SELECT name FROM sqlite_master WHERE type = 'table'"
     ).fetchall()
     for (name,) in table_names:
-        parts = name.split("_")
-        if len(parts) == 3 and parts[1] == "stock":
-            symbols.add(parts[0].upper())
+        identity = parse_table(name)
+        if identity and identity.family == 'price_history' and identity.instrument_type == 'stock':
+            symbols.add(identity.symbol.upper())
 
     return sorted(symbol for symbol in symbols if symbol and
                   symbol not in indexes and symbol not in delisted)

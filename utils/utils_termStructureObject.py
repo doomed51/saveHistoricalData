@@ -3,6 +3,7 @@ import seaborn as sns
 import sqlite3
 import config
 import utils
+from table_identity import classify_symbol
 
 class TermStructure:
     def __init__(self, symbol, interval, symbol_underlying):
@@ -29,7 +30,7 @@ class TermStructure:
 
     def get_underlying_pxhistory(self):
         # set type 
-        if self.symbol_underlying in config._indexList:
+        if classify_symbol(self.symbol_underlying) == 'index':
             type = 'index'
         else:
             type = 'stock'

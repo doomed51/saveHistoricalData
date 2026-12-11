@@ -39,8 +39,6 @@ from table_identity import (
 """ Global vars """
 dbname_index = config.dbname_stock
 
-index_list = config._indexList # global reference list of index symbols, this is some janky ass shit .... 
-
 def _removeDuplicates(tablename, conn=None):
     """
     utility - permanently remove duplicate records from ohlc table
