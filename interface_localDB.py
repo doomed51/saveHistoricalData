@@ -432,15 +432,29 @@ def getRecords(conn):
         if table_names.empty:
             return pd.DataFrame()
 
-        # Split table names more efficiently using vectorized operations
+        identities = [
+            identity
+            for identity in (parse_table(name) for name in table_names['name'])
+            if identity is not None
+        ]
+        if not identities:
+            return pd.DataFrame()
+
         records = pd.DataFrame(
-            table_names['name'].str.split('_', expand=True).values,
-            columns=['symbol', 'type/expiry', 'interval']
+            [
+                (
+                    identity.symbol,
+                    identity.expiry if identity.instrument_type == 'future' else identity.instrument_type,
+                    identity.interval,
+                    identity.name,
+                )
+                for identity in identities
+            ],
+            columns=['symbol', 'type/expiry', 'interval', 'name'],
         )
-        records['name'] = table_names['name']
 
         # Convert list to tuple for caching and fetch metadata
-        metadata = _batch_fetch_metadata(conn, tuple(table_names['name'].tolist()))
+        metadata = _batch_fetch_metadata(conn, tuple(records['name'].tolist()))
         
         # Update records with metadata
         records = pd.concat([records, metadata], axis=1)
@@ -660,9 +674,9 @@ def getLookup_symbolRecords(conn, include_type=False):
         symbolRecords['firstRecordDate'] = pd.to_datetime(
             symbolRecords['firstRecordDate'], format='ISO8601'
         )
-        symbolRecords['type'] = symbolRecords['name'].str.split('_', expand=True)[1]
-        symbolRecords['type'] = symbolRecords['type'].apply(
-            lambda value: 'future' if value.isdigit() else value
+        identities = symbolRecords['name'].map(parse_table)
+        symbolRecords['type'] = identities.apply(
+            lambda identity: identity.instrument_type if identity is not None else None
         )
     else:
         symbolRecords['firstRecordDate'] = pd.to_datetime(symbolRecords['firstRecordDate'])
@@ -889,7 +903,7 @@ def futures_getCellValue(conn, symbol, interval='1day', lastTradeMonth='202308',
             value of the target cell
     """
     # construct tablename
-    tableName = symbol+'_'+str(lastTradeMonth)+'_'+interval
+    tableName = futures_table(symbol, str(lastTradeMonth), interval)
     targetDate = '2023-07-21 00:00:00'
     # run sql query to get cell value 
     sqlStatement = 'SELECT '+targetColumn+' FROM '+tableName+' WHERE date = \''+targetDate+'\''

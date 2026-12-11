@@ -219,6 +219,29 @@ class TestLocalDbMigration(unittest.TestCase):
         finally:
             conn.close()
 
+    def test_futures_cell_value_uses_canonical_table_name(self):
+        conn = make_connection()
+        try:
+            row = make_history('VIX', expiry='202401').iloc[:1].copy()
+            row['date'] = '2023-07-21 00:00:00'
+            row['close'] = 42.0
+            row.to_sql('VIX_202401_1day', conn, index=False)
+
+            value = current_db.futures_getCellValue(
+                conn, 'vix', lastTradeMonth=202401, targetColumn='close'
+            )
+            self.assertEqual(value, 42.0)
+
+            # Whitespace normalization makes the canonical name independent of
+            # SQLite's case-insensitive table matching.
+            value = current_db.futures_getCellValue(
+                conn, 'vix', interval='1 day', lastTradeMonth=202401,
+                targetColumn='close',
+            )
+            self.assertEqual(value, 42.0)
+        finally:
+            conn.close()
+
 
 if __name__ == '__main__':
     unittest.main()
