@@ -23,6 +23,7 @@ HIGH_PRIORITY_SYMBOLS = ['SPX', 'VIX', 'VIX3M', 'VVIX', 'AVGO', 'VWO', 'VEA', 'T
 intervals = ['1 min', '5 mins', '30 mins', '1 day']
 _indexList = ['GVZ', 'INDU', 'NDX', 'VIX', 'VIX3M', 'VVIX', 'SPX', 'VIX1D', 'TSX', 'NDX', 'LONGVOL']
 _index = ['GVZ', 'INDU', 'NDX', 'VIX', 'VIX3M', 'VVIX', 'SPX', 'VIX1D', 'TSX', 'NDX', 'LONGVOL']
+index_symbols = ['GVZ', 'INDU', 'NDX', 'VIX', 'VIX3M', 'VVIX', 'SPX', 'VIX1D', 'TSX', 'LONGVOL']
 delisted_symbols = ['BURU']
 
 ## Lookup dicts 
