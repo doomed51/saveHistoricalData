@@ -3,6 +3,7 @@ import interface_localDB as db
 
 import config
 import sqlite3
+from table_identity import futures_table, parse_table, price_history_table
 
 ## restores firstRecordDate column in lookoup table 
 # get list of tables in db 
@@ -25,19 +26,40 @@ def restoreFirstRecordDate():
         lookup.to_sql('00-lookup_symbolRecords', conn, if_exists='replace', index=False)
 
 # restore name column in lookup table
-def restoreName():
-    with sqlite3.connect(config.dbname_stock) as conn:
+def restoreName(conn=None):
+    close_conn = conn is None
+    if close_conn:
+        conn = sqlite3.connect(config.dbname_stock)
+    try:
         # read in the lookup table 
         sqlStatement_selectRecordsTable = 'SELECT * FROM \'00-lookup_symbolRecords\''
         lookup = pd.read_sql(sqlStatement_selectRecordsTable, conn)
 
-        # add name column by appending column symbol_type_interval
-        lookup['name'] = lookup['symbol'] + '_' + lookup['type'] + '_' + lookup['interval']
-        # make name the first column 
-        lookup = lookup[['name', 'symbol', 'type', 'interval', 'numMissingBusinessDays']]
-        
+        # add name column from the canonical table identity
+        lookup['name'] = lookup.apply(_lookup_row_name, axis=1)
+        # make name the first column, preserving the other lookup columns
+        lookup = lookup[['name'] + [column for column in lookup.columns if column != 'name']]
+
         # update lookup table
         lookup.to_sql('00-lookup_symbolRecords', conn, if_exists='replace', index=False)
+    finally:
+        if close_conn:
+            conn.close()
+
+
+def _lookup_row_name(row):
+    """Rebuilds a lookup row's table name from its symbol, interval, and expiry."""
+    expiry = ''
+    if 'lastTradeDate' in row.index:
+        expiry = row['lastTradeDate']
+    if expiry is None or pd.isna(expiry) or str(expiry).strip() == '':
+        # Legacy lookup tables stored the futures expiry in the type column.
+        legacy_type = str(row.get('type', '')).strip()
+        if legacy_type.isascii() and legacy_type.isdigit() and len(legacy_type) in (6, 8):
+            expiry = legacy_type
+    if expiry is None or pd.isna(expiry) or str(expiry).strip() == '':
+        return price_history_table(row['symbol'], row['interval'])
+    return futures_table(row['symbol'], str(expiry).strip(), row['interval'])
 
 """
     This function changes changes a column name for all tables in the db other than the lookup tables 
@@ -62,24 +84,27 @@ def changeColumnName(conn, fromName, toName):
 
 def drop_tables_with_malformed_expiry(conn):
     """
-        This function drops all tables in the db that have an expiry column with 6 characters (malformed)
+        This function drops tables whose numeric expiry token is not a valid
+        six- or eight-digit futures expiry. Non-numeric middle tokens (spot
+        index/stock, ticks, and term-structure names) are left untouched.
     """
     # read in all tables in db 
     sql_getTables = 'SELECT name FROM sqlite_master WHERE type=\'table\' AND NOT name LIKE \'00-lookup%\''
     tables = pd.read_sql(sql_getTables, conn)
-    
-    # split name into symbol, expiry, interval columns
-    tables['symbol'] = tables['name'].str.split('_', expand=True)[0]
-    tables['expiry'] = tables['name'].str.split('_', expand=True)[1]
-    tables['interval'] = tables['name'].str.split('_', expand=True)[2]
 
-    # select rows where expiry has only 6 chars
-    tables = tables[tables['expiry'].str.len() == 6]
-
-    # drop tables from db that are in tables 
     for table in tables['name']:
-        sql_dropTable = 'DROP TABLE \'%s\''%(table)
-        conn.execute(sql_dropTable)
+        parts = str(table).split('_')
+        if len(parts) != 3:
+            continue
+        expiry_token = parts[1]
+        if not expiry_token.isdigit():
+            continue
+        if parse_table(str(table)) is not None:
+            # Valid six- and eight-digit expiries (and spot/tick names) survive.
+            continue
+
+        quoted_table = str(table).replace('"', '""')
+        conn.execute('DROP TABLE "%s"' % quoted_table)
 
 def generate_subset_of_db(conn, subset_db_path:str, table_name_fragment:str, table_name_fragment2:str):
     subset_conn = sqlite3.connect(subset_db_path)
@@ -136,21 +161,38 @@ def generate_subset_of_db(conn, subset_db_path:str, table_name_fragment:str, tab
     subset_conn.close()
     
     # generate lookup table based on the tables copied (tables_to_copy)
-    lookup = pd.DataFrame(tables_to_copy, columns=['name'])
-    lookup['symbol'] = lookup['name'].str.split('_', expand=True)[0]
-    lookup['type'] = lookup['name'].str.split('_', expand=True)[1]
-    lookup['interval'] = lookup['name'].str.split('_', expand=True)[2]
+    identities = [
+        identity
+        for identity in (parse_table(str(row[0])) for row in tables_to_copy)
+        if identity is not None
+    ]
+    lookup = pd.DataFrame(
+        [
+            (
+                identity.name,
+                identity.symbol,
+                identity.expiry if identity.instrument_type == 'future' else identity.instrument_type,
+                identity.interval,
+            )
+            for identity in identities
+        ],
+        columns=['name', 'symbol', 'type', 'interval'],
+    )
     lookup['numMissingBusinessDays'] = 0
     lookup['firstRecordDate'] = None
 
     # update lookup table
-    with sqlite3.connect(subset_db_path) as conn:
-        lookup.to_sql('00-lookup_symbolRecords', conn, if_exists='replace', index=False)
+    lookup_conn = sqlite3.connect(subset_db_path)
+    try:
+        lookup.to_sql('00-lookup_symbolRecords', lookup_conn, if_exists='replace', index=False)
+    finally:
+        lookup_conn.close()
 
 
 
-with sqlite3.connect(config.dbname_stock) as conn:
-    #changeColumnName(conn, 'lastTradeMonth', 'lastTradeDate')
-    # drop_tables_with_malformed_expiry(conn)
-    generate_subset_of_db(conn, '/workbench/historicalData/venv/saveHistoricalData/data/db_subset.db', '%_30mins', '%_1day')
+if __name__ == '__main__':
+    with sqlite3.connect(config.dbname_stock) as conn:
+        #changeColumnName(conn, 'lastTradeMonth', 'lastTradeDate')
+        # drop_tables_with_malformed_expiry(conn)
+        generate_subset_of_db(conn, '/workbench/historicalData/venv/saveHistoricalData/data/db_subset.db', '%_30mins', '%_1day')
 

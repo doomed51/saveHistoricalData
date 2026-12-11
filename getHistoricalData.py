@@ -44,6 +44,7 @@ import time
 import interface_ibkr as ib
 import interface_localDB as db
 import stock_split_sync
+from table_identity import classify_symbol, futures_table, parse_table, price_history_table
 
 ######### SET GLOBAL VARS #########
 
@@ -51,7 +52,6 @@ _tickerFilepath = config.watchlist_main ## List of symbols to keep track of
 _dbName_index = config.dbname_stock ## Default DB names 
 
 intervals_index = config.intervals
-_index = config._index
 
 # load currency lookup table from config 
 currency_mapping = config.currency_mapping
@@ -214,7 +214,7 @@ def update_vix_futures_history_from_rwtools(filepath):
 
     # for each unique expiry in the raw csv, construct tablename, and insert into the db
     for expiry in raw_csv['expiry'].unique():
-        tablename = 'VIX_%s_1day'%(expiry.replace('-', ''))
+        tablename = futures_table('VIX', expiry.replace('-', ''), '1day')
         # check if table exists in db
         if tablename in db_recs['name'].tolist():
             print('%s [yellow]already exists in db, appending any missing data...[/yellow]'%(tablename))
@@ -361,7 +361,7 @@ def updateRecordHistory(ibkr, records, symbolsWithOutdatedData= pd.DataFrame(), 
 
         for newIndex in newlyAddedIndices['symbol']:
             # set type 
-            if newIndex in _index:
+            if classify_symbol(newIndex) == 'index':
                 type = 'index'
             else:
                 type = 'stock'
@@ -458,7 +458,7 @@ def updateRecordHistory(ibkr, records, symbolsWithOutdatedData= pd.DataFrame(), 
                 if row['symbol'] in earliestAvailableTimestamps_cache:
                     earliestTimestamp = earliestAvailableTimestamps_cache[row['symbol']]
                 else:
-                    earliestTimestamp = ib.getEarliestTimeStamp(ibkr, get_contract(symbol=row['symbol'], type='index' if row['symbol'] in _index else 'stock'))
+                    earliestTimestamp = ib.getEarliestTimeStamp(ibkr, get_contract(symbol=row['symbol'], type='index' if classify_symbol(row['symbol']) == 'index' else 'stock'))
                     earliestAvailableTimestamps_cache[row['symbol']] = earliestTimestamp
                 if not earliestTimestamp: 
                     continue 
@@ -652,7 +652,7 @@ def updatePreHistoricData(ibkr, should_yield=None):
             try:
                 symbol_earliest_ts_cache[symbol] = ib.getEarliestTimeStamp(
                     ibkr,
-                    get_contract(symbol=symbol, type='index' if symbol in _index else 'stock')
+                    get_contract(symbol=symbol, type='index' if classify_symbol(symbol) == 'index' else 'stock')
                 )
             except Exception:
                 symbol_earliest_ts_cache[symbol] = pd.NaT
@@ -781,12 +781,12 @@ def updatePreHistoricData(ibkr, should_yield=None):
 
             # update lookup metadata with the actual first record date currently in DB
             with db.sqlite_connection(_dbName_index) as conn:
-                type = 'index' if symbol in _index else 'stock'
-                tablename = symbol+'_'+type+'_'+interval_no_space
+                table_name = price_history_table(symbol, interval_no_space)
+                type = classify_symbol(symbol)
                 db_first_record_date = db._getFirstRecordDate(row, conn)
                 if pd.isna(pd.to_datetime(db_first_record_date, errors='coerce')):
                     db_first_record_date = earliestAvailableTimestamp
-                db.refresh_lookup_from_history(conn, tablename, type, db_first_record_date)
+                db.refresh_lookup_from_history(conn, table_name, type, db_first_record_date)
                 if searched_for_prehistory and not interrupted:
                     failed_runs, exhausted = db.recordPrehistoryAttempt(
                         conn,
@@ -928,7 +928,15 @@ def _save_lookup_table_records(dbname, lookupTableName, lookupTableRecords, reco
         return
 
     print(' Lookup table is empty, initializing with db records...')
-    records_forInput[['symbol', 'type', 'interval']] = records_forInput['name'].str.split('_', expand=True)
+    identities = records_forInput['name'].map(lambda name: parse_table(str(name)))
+    records_forInput = records_forInput.loc[identities.notna()].copy()
+    identities = identities.loc[identities.notna()]
+    records_forInput['symbol'] = [identity.symbol for identity in identities]
+    records_forInput['type'] = [
+        identity.expiry if identity.instrument_type == 'future' else identity.instrument_type
+        for identity in identities
+    ]
+    records_forInput['interval'] = [identity.interval for identity in identities]
     records_forInput = records_forInput[['name', 'symbol', 'type', 'interval', 'numMissingBusinessDays', 'firstRecordDate']]
 
     with db.sqlite_connection(dbname) as conn:
@@ -970,7 +978,7 @@ def get_contract(symbol, type='stock', currency='USD', exchange=None):
     
     # change type to index if in index list
     if type != 'future': 
-        if symbol in _index:
+        if classify_symbol(symbol) == 'index':
             type = 'index'
     
     # construct contract 

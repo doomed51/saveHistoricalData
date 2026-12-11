@@ -31,6 +31,12 @@ flowchart LR
     S --> T
     T --> TS[("Term-structure SQLite")]
 
+    TI["Table identity<br/>table_identity.py<br/>grammar, classification, parsing"]
+    E --> TI
+    F --> TI
+    D --> TI
+    K --> TI
+
     X --> K["Tick interface<br/>interface_ticks.py"]
     K <--> TX[("Ticks SQLite<br/>WAL")]
     TX --> R["R / RSQLite research"]
@@ -43,7 +49,7 @@ flowchart LR
 - **Futures:** [`maintainHistoricalData_futures.py`](../maintainHistoricalData_futures.py) handles contract discovery, history updates, and gap work. [`maintainHistoricalData_futures_v2.py`](../maintainHistoricalData_futures_v2.py) is another maintenance entry point; it queues work by contract and interval and records progress in `00-progress_tracker`.
 - **IBKR access:** [`interface_ibkr.py`](../interface_ibkr.py) connects to local TWS, constructs stock, index, and futures requests, retrieves historical bars, and paces requests.
 - **Split history:** [`stock_split_sync.py`](../stock_split_sync.py) selects tracked non-index symbols from the equity watchlist and existing stock tables. At startup and during each bulk-update cycle it checks up to 50 due symbols or runs for 120 seconds, whichever comes first. A successful symbol is due again after 24 hours. Yahoo requests are at least one second apart. The provider-wide exponential cooldown after a rate limit is persisted, so IBKR history work can continue and a later cycle or run can resume split checks. [`yfinance_splits.py`](../yfinance_splits.py) fetches and validates Yahoo's full split history.
-- **SQLite access:** [`interface_localDB.py`](../interface_localDB.py) writes price history, removes duplicate dates, and updates lookup metadata. [`interface_localDb_old.py`](../interface_localDb_old.py) forwards legacy calls to it. Shared connection, date, string, and exchange lookup helpers live in [`local_db_shared.py`](../local_db_shared.py). [`db_utils.py`](../db_utils.py) contains additional database maintenance utilities. Price-history tables are named by symbol, instrument type or futures expiry, and interval, such as `SPY_stock_1day` or `ES_202612_1day`.
+- **SQLite access:** [`interface_localDB.py`](../interface_localDB.py) writes price history, removes duplicate dates, and updates lookup metadata. [`interface_localDb_old.py`](../interface_localDb_old.py) forwards legacy calls to it. Shared connection, date, string, and exchange lookup helpers live in [`local_db_shared.py`](../local_db_shared.py). [`db_utils.py`](../db_utils.py) contains additional database maintenance utilities. [`table_identity.py`](../table_identity.py) constructs and parses instrument-table names: price-history tables use symbol, instrument type or futures expiry, and interval, such as `SPY_stock_1day` or `ES_202612_1day`. Its classification reads `config.index_symbols`, the only index registry.
 - **SPX index ticks:** [`maintainSPXTicks.py`](../maintainSPXTicks.py) collects event-driven SPX ticks from IBKR historical tick requests into its own SQLite file. It does not write the equities or futures databases, and the bar collectors do not discover or alter tick tables. See [SPX tick history](#spx-tick-history).
 
 Split data is stored in the equities database in `00-split_events` (dates, ratios, source, observation times, and omission flags), `00-split_sync` (per-symbol attempts and successful checks), and `00-split_provider_state` (Yahoo cooldown). Successful full responses update ratios and flag prior events omitted by Yahoo without deleting them. Empty responses record a successful check. Yahoo errors leave events intact. The `00-` prefix excludes these tables from price-table discovery. Split sync does not read, audit, adjust, or replace OHLCV rows; the existing IBKR `TRADES` request and price write flow are unchanged.
@@ -54,7 +60,7 @@ Split data is stored in the equities database in `00-split_events` (dates, ratio
 
 [`interface_ticks.py`](../interface_ticks.py) owns the schema and queries:
 
-- `SPX_index_ticks` (`date TEXT PRIMARY KEY`, `price REAL`, `WITHOUT ROWID`) is the canonical tick table. Tables are named `<symbol>_index_ticks`; the clustered primary key makes date-range scans contiguous. There are no bar, symbol, or size columns, and no bars are derived or forward-filled.
+- `SPX_index_ticks` (`date TEXT PRIMARY KEY`, `price REAL`, `WITHOUT ROWID`) is the canonical tick table. [`table_identity.py`](../table_identity.py) builds the `<symbol>_index_ticks` names; the clustered primary key makes date-range scans contiguous. There are no bar, symbol, or size columns, and no bars are derived or forward-filled.
 - `00-tick_sessions` is the expected-session state table keyed by `(symbol, session_date)`: calendar open and close, `status`, row count, first and last tick, request and attempt counts, last error, and fetch time. Statuses are `pending`, `in_progress`, `retry`, `complete`, `partial`, `unavailable`, and `failed`. Audit uses this table plus the tick rows; it does not infer completeness from `MAX(date)` alone.
 
 `date` is naive Eastern time text in `YYYY-MM-DD HH:MM:SS`, matching the existing bar tables, so joins and comparisons need no conversion. IBKR request start strings use UTC notation (`YYYYMMDD-HH:MM:SS`). Provider timestamps are UTC-aware and are converted to `America/New_York` before storage, so the TWS timezone setting does not change the result. `00-tick_sessions` uses the same Eastern text for its open, close, first, and last values.

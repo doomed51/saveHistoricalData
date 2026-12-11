@@ -20,6 +20,7 @@ from rich import print
 import config
 import interface_ibkr as ibkr
 import interface_localDB as db
+from table_identity import futures_table
 
 from maintainHistoricalData_futures import (
     _getWatchlist,
@@ -145,7 +146,7 @@ def _safe_get_table_bounds(conn, tablename):
 
 
 def _upsert_progress_row(conn, symbol, expiry, interval, status, earliest_timestamp=None, last_fetched_end_date=None):
-    tablename = '%s_%s_%s' % (symbol, expiry, interval.replace(' ', ''))
+    tablename = futures_table(symbol, str(expiry), interval)
     now_ts = pd.Timestamp.now().floor('s')
     target_end_date = _get_target_end_date(expiry)
 
@@ -187,7 +188,7 @@ def _initialize_progress_tracker(conn, ib):
         for row in contracts.itertuples(index=False):
             symbol = row.symbol
             expiry = str(row.expiry)
-            tablename = '%s_%s_%s' % (symbol, expiry, interval.replace(' ', ''))
+            tablename = futures_table(symbol, expiry, interval)
 
 
 
