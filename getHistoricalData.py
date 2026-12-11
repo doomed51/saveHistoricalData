@@ -44,7 +44,7 @@ import time
 import interface_ibkr as ib
 import interface_localDB as db
 import stock_split_sync
-from table_identity import classify_symbol, futures_table, price_history_table
+from table_identity import classify_symbol, futures_table, parse_table, price_history_table
 
 ######### SET GLOBAL VARS #########
 
@@ -928,7 +928,15 @@ def _save_lookup_table_records(dbname, lookupTableName, lookupTableRecords, reco
         return
 
     print(' Lookup table is empty, initializing with db records...')
-    records_forInput[['symbol', 'type', 'interval']] = records_forInput['name'].str.split('_', expand=True)
+    identities = records_forInput['name'].map(lambda name: parse_table(str(name)))
+    records_forInput = records_forInput.loc[identities.notna()].copy()
+    identities = identities.loc[identities.notna()]
+    records_forInput['symbol'] = [identity.symbol for identity in identities]
+    records_forInput['type'] = [
+        identity.expiry if identity.instrument_type == 'future' else identity.instrument_type
+        for identity in identities
+    ]
+    records_forInput['interval'] = [identity.interval for identity in identities]
     records_forInput = records_forInput[['name', 'symbol', 'type', 'interval', 'numMissingBusinessDays', 'firstRecordDate']]
 
     with db.sqlite_connection(dbname) as conn:

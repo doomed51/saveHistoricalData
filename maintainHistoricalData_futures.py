@@ -307,7 +307,10 @@ def updateRecords(ib_):
         latestRecords = db.getRecords(conn)
 
     # drop latestRecords where expiry is before current date
-    latestRecords = latestRecords.loc[latestRecords['type/expiry'] > datetime.today().strftime('%Y%m%d')].sort_values(by=['interval']).reset_index(drop=True)
+    today = datetime.today().date()
+    latestRecords = latestRecords.loc[
+        latestRecords['type/expiry'].map(lambda value: _is_expiry_after(value, today))
+    ].sort_values(by=['interval']).reset_index(drop=True)
 
     # find contracts missing from db 
     missingContracts = pd.DataFrame()
@@ -548,19 +551,59 @@ def _is_intraday_interval(interval_value):
     interval_str = str(interval_value).lower().replace(' ', '')
     return ('min' in interval_str) or ('hour' in interval_str)
 
+def _expiry_to_date(value):
+    """
+        Converts a futures expiry value to a date.
+
+        Six-digit YYYYMM expiries resolve to the last calendar day of the month;
+        eight-digit YYYYMMDD expiries resolve to the exact date. Other
+        date-like values are parsed directly. Returns None when unparseable.
+    """
+    try:
+        if pd.isna(value):
+            return None
+    except (TypeError, ValueError):
+        pass
+
+    text = str(value).strip()
+    if text == '':
+        return None
+
+    if re.fullmatch(r'[0-9]{6}', text):
+        try:
+            return (pd.Timestamp(text + '01') + pd.offsets.MonthEnd(0)).date()
+        except Exception:
+            return None
+
+    if re.fullmatch(r'[0-9]{8}', text):
+        try:
+            return pd.to_datetime(text, format='%Y%m%d').date()
+        except Exception:
+            return None
+
+    parsed = pd.to_datetime(text, errors='coerce')
+    if pd.isna(parsed):
+        return None
+    return parsed.date()
+
+
+def _is_expiry_after(value, reference_date):
+    """Returns True when value resolves to an expiry date after reference_date."""
+    expiry_date = _expiry_to_date(value)
+    return expiry_date is not None and expiry_date > reference_date
+
+
 def _extract_last_trade_date_from_tablename(tablename, fallback_date=None):
     """
         Extracts expiry date from a futures table name and returns date.
-        Supports YYYYMM (first of month) and YYYYMMDD expiries.
+        Supports YYYYMM (last calendar day of month) and YYYYMMDD expiries.
         Uses fallback_date when parsing fails.
     """
     identity = parse_table(str(tablename))
     if identity is not None and identity.instrument_type == 'future':
-        expiry_format = '%Y%m%d' if len(identity.expiry) == 8 else '%Y%m'
-        try:
-            return pd.to_datetime(identity.expiry, format=expiry_format).date()
-        except Exception:
-            pass
+        expiry_date = _expiry_to_date(identity.expiry)
+        if expiry_date is not None:
+            return expiry_date
 
     tokens = str(tablename).split('_')
     for token in tokens:
@@ -781,7 +824,10 @@ def generate_pxhistory_metadata_master_table(conn):
 
         min_date = pd.to_datetime(bounds[0]).date()
         max_date = pd.to_datetime(bounds[1]).date() if bounds[1] is not None else min_date
-        last_trade_date = pd.to_datetime(inferred_last_trade_date).date()
+        last_trade_date = _expiry_to_date(inferred_last_trade_date)
+        if last_trade_date is None:
+            print('%s: [red]Error parsing lastTradeDate for %s, skipping...[/red]'%(datetime.now().strftime('%H:%M:%S'), tablename))
+            continue
         end_date = max(max_date, last_trade_date)
 
         try:
@@ -990,6 +1036,9 @@ def update_gaps_in_pxhistory(conn, ib, ibkr_lookback_period = '5 D'):
         if identity is None:
             print('%s: [red]Skipping %s: could not parse table identity[/red]'%(datetime.now().strftime('%H:%M:%S'), tablename))
             continue
+        if identity.instrument_type != 'future':
+            print('%s: [yellow]Skipping %s: not a futures table[/yellow]'%(datetime.now().strftime('%H:%M:%S'), tablename))
+            continue
         symbol, expiry, interval = identity.symbol, identity.expiry, identity.interval
         exchange = _get_exchange_for_symbol(symbol)
         print('%s: [yellow]Checking gaps for %s:%s...[/yellow]'%(datetime.now().strftime('%H:%M:%S'), exchange, tablename))
@@ -1001,7 +1050,8 @@ def update_gaps_in_pxhistory(conn, ib, ibkr_lookback_period = '5 D'):
             contract = Future(symbol=symbol, lastTradeDateOrContractMonth=expiry, exchange=exchange, currency='USD', includeExpired=True)
         
         # if expiry is more than 2 years ago, update metadata to reflect no gaps and continue
-        if pd.to_datetime(expiry) < datetime.today() - relativedelta(years=2):
+        expiry_date = _expiry_to_date(expiry)
+        if expiry_date is not None and expiry_date < (datetime.today() - relativedelta(years=2)).date():
             print('%s: [yellow]Expiry for %s is more than 2 years ago, marking as no gaps and skipping...[/yellow]'%(datetime.now().strftime('%H:%M:%S'), tablename))
             update_metadata(pxhistory_metadata, tablename, DEFAULT_DATE_IF_NO_GAPS, num_unique_gaps=0)
             continue
@@ -1038,7 +1088,7 @@ def update_gaps_in_pxhistory(conn, ib, ibkr_lookback_period = '5 D'):
         ibkr_pxhistory['lastTradeDate'] = expiry                 
 
         # save history to db 
-        if expiry > datetime.today().strftime('%Y%m%d'):
+        if _is_expiry_after(expiry, datetime.today().date()):
             earliestTimestamp = ibkr.getEarliestTimeStamp_m(ib, symbol=symbol, lastTradeDate=expiry, exchange=exchange)
         else:
             earliestTimestamp = pd.to_datetime((datetime.today() - relativedelta(years=2)).strftime('%Y-%m-%d'))
@@ -1358,7 +1408,10 @@ def check_futures_data_integrity():
     ## get latest data records in db.
     with db.sqlite_connection(dbName_futures) as conn:
         latestData = db.getRecords(conn)
-    active_contracts = latestData.loc[latestData['type/expiry'] > datetime.today().strftime('%Y%m%d')]
+    today = datetime.today().date()
+    active_contracts = latestData.loc[
+        latestData['type/expiry'].map(lambda value: _is_expiry_after(value, today))
+    ]
     active_contracts = active_contracts.loc[active_contracts['interval'] == '1 day']
 
     for index, record in active_contracts.iterrows():

@@ -159,6 +159,7 @@ tests/
 !/test_stock_split_sync.py
 !/test_table_identity.py
 !/test_futures_table_identity.py
+!/test_db_utils.py
 
 # isolated worktrees
 .worktrees/
