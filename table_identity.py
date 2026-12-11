@@ -1,5 +1,6 @@
 """Canonical instrument-table naming for SQLite history tables."""
 
+import re
 from dataclasses import dataclass
 from typing import Literal, Optional
 
@@ -23,11 +24,38 @@ def classify_symbol(symbol: str) -> Literal['index', 'stock']:
     return 'stock'
 
 
-def price_history_table(symbol: str, interval: str) -> str:
-    normalized_symbol = symbol.strip().upper()
-    normalized_interval = ''.join(interval.split()).lower()
-    if not normalized_symbol:
+def _normalize_symbol(symbol: str) -> str:
+    normalized = symbol.strip().upper()
+    if not normalized:
         raise ValueError('symbol must not be empty')
-    if not normalized_interval:
+    return normalized
+
+
+def _normalize_interval(interval: str) -> str:
+    normalized = ''.join(interval.split()).lower()
+    if not normalized:
         raise ValueError('interval must not be empty')
+    return normalized
+
+
+def _normalize_expiry(expiry: str) -> str:
+    if re.fullmatch(r'[0-9]{6}(?:[0-9]{2})?', expiry) is None:
+        raise ValueError('expiry must be six or eight digits (YYYYMM or YYYYMMDD)')
+    return expiry
+
+
+def price_history_table(symbol: str, interval: str) -> str:
+    normalized_symbol = _normalize_symbol(symbol)
+    normalized_interval = _normalize_interval(interval)
     return f'{normalized_symbol}_{classify_symbol(normalized_symbol)}_{normalized_interval}'
+
+
+def futures_table(symbol: str, expiry: str, interval: str) -> str:
+    normalized_symbol = _normalize_symbol(symbol)
+    normalized_expiry = _normalize_expiry(expiry)
+    normalized_interval = _normalize_interval(interval)
+    return f'{normalized_symbol}_{normalized_expiry}_{normalized_interval}'
+
+
+def tick_table(symbol: str) -> str:
+    return f'{_normalize_symbol(symbol)}_index_ticks'
