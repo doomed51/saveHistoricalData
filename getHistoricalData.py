@@ -44,6 +44,7 @@ import time
 import interface_ibkr as ib
 import interface_localDB as db
 import stock_split_sync
+from table_identity import classify_symbol, futures_table, price_history_table
 
 ######### SET GLOBAL VARS #########
 
@@ -214,7 +215,7 @@ def update_vix_futures_history_from_rwtools(filepath):
 
     # for each unique expiry in the raw csv, construct tablename, and insert into the db
     for expiry in raw_csv['expiry'].unique():
-        tablename = 'VIX_%s_1day'%(expiry.replace('-', ''))
+        tablename = futures_table('VIX', expiry.replace('-', ''), '1day')
         # check if table exists in db
         if tablename in db_recs['name'].tolist():
             print('%s [yellow]already exists in db, appending any missing data...[/yellow]'%(tablename))
@@ -781,12 +782,12 @@ def updatePreHistoricData(ibkr, should_yield=None):
 
             # update lookup metadata with the actual first record date currently in DB
             with db.sqlite_connection(_dbName_index) as conn:
-                type = 'index' if symbol in _index else 'stock'
-                tablename = symbol+'_'+type+'_'+interval_no_space
+                table_name = price_history_table(symbol, interval_no_space)
+                type = classify_symbol(symbol)
                 db_first_record_date = db._getFirstRecordDate(row, conn)
                 if pd.isna(pd.to_datetime(db_first_record_date, errors='coerce')):
                     db_first_record_date = earliestAvailableTimestamp
-                db.refresh_lookup_from_history(conn, tablename, type, db_first_record_date)
+                db.refresh_lookup_from_history(conn, table_name, type, db_first_record_date)
                 if searched_for_prehistory and not interrupted:
                     failed_runs, exhausted = db.recordPrehistoryAttempt(
                         conn,

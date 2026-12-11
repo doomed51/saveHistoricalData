@@ -32,6 +32,7 @@ from rich import print
 import config
 import interface_ibkr as ib
 import interface_localDB as db
+from table_identity import price_history_table
 
 _CHUNK_DAYS = 90  # backward lookback window per IBKR request while rebuilding history
 
@@ -119,8 +120,7 @@ def _replace_symbol_table(conn, symbol, history, earliestTimestamp):
     Renames any existing '<symbol>_<type>_1day' table to a '_corrupt_<timestamp>'
     backup (instead of dropping it), then writes the fresh history in its place.
     """
-    type_ = 'index' if symbol in config._index else 'stock'
-    tableName = '%s_%s_1day' % (symbol, type_)
+    tableName = price_history_table(symbol, '1day')
 
     existing = pd.read_sql(
         "SELECT name FROM sqlite_master WHERE type='table' AND name=?", conn, params=(tableName,)
@@ -215,8 +215,7 @@ def spot_check_symbol(symbol, lookback_days=90, ibkr=None, tolerance=0.005):
     freshBars = freshBars[['date', 'open', 'high', 'low', 'close', 'volume']].copy()
     freshBars['date'] = pd.to_datetime(freshBars['date']).dt.normalize()
 
-    type_ = 'index' if symbol in config._index else 'stock'
-    tableName = '%s_%s_1day' % (symbol, type_)
+    tableName = price_history_table(symbol, '1day')
 
     with db.sqlite_connection(config.dbname_stock) as conn:
         try:
@@ -391,8 +390,7 @@ def spot_check_symbol_directib(
     # -----------------------------------------------------------------
     # Load local database data
     # -----------------------------------------------------------------
-    type_ = 'index' if symbol in config._index else 'stock'
-    tableName = '%s_%s_1day' % (symbol, type_)
+    tableName = price_history_table(symbol, '1day')
 
     with db.sqlite_connection(config.dbname_stock) as conn:
         try:
