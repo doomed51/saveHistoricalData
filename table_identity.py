@@ -59,3 +59,21 @@ def futures_table(symbol: str, expiry: str, interval: str) -> str:
 
 def tick_table(symbol: str) -> str:
     return f'{_normalize_symbol(symbol)}_index_ticks'
+
+
+def parse_table(name: str) -> Optional[TableIdentity]:
+    parts = name.split('_')
+    if len(parts) != 3:
+        return None
+    symbol, middle, interval = parts
+    if not symbol or not interval:
+        return None
+    if interval == 'ticks':
+        if middle != 'index':
+            return None
+        return TableIdentity(name, 'ticks', symbol, interval, 'index', None)
+    if middle in ('index', 'stock'):
+        return TableIdentity(name, 'price_history', symbol, interval, middle, None)
+    if re.fullmatch(r'[0-9]{6}(?:[0-9]{2})?', middle):
+        return TableIdentity(name, 'price_history', symbol, interval, 'future', middle)
+    return None

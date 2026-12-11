@@ -1,6 +1,13 @@
 import unittest
 
-from table_identity import classify_symbol, futures_table, price_history_table, tick_table
+from table_identity import (
+    TableIdentity,
+    classify_symbol,
+    futures_table,
+    parse_table,
+    price_history_table,
+    tick_table,
+)
 
 
 class TestSpotTableIdentity(unittest.TestCase):
@@ -32,3 +39,64 @@ class TestFuturesAndTickIdentity(unittest.TestCase):
 
     def test_tick_table_normalizes_symbol(self):
         self.assertEqual(tick_table('spx'), 'SPX_index_ticks')
+
+
+class TestParseTable(unittest.TestCase):
+    def test_parses_spot_price_history(self):
+        self.assertEqual(
+            parse_table('AAL_stock_1min'),
+            TableIdentity('AAL_stock_1min', 'price_history', 'AAL', '1min', 'stock', None),
+        )
+        self.assertEqual(
+            parse_table('SPX_index_1day'),
+            TableIdentity('SPX_index_1day', 'price_history', 'SPX', '1day', 'index', None),
+        )
+
+    def test_parses_futures_with_six_and_eight_digit_expiries(self):
+        self.assertEqual(
+            parse_table('VIX_202401_1day'),
+            TableIdentity('VIX_202401_1day', 'price_history', 'VIX', '1day', 'future', '202401'),
+        )
+        self.assertEqual(
+            parse_table('CL_20240422_1day'),
+            TableIdentity('CL_20240422_1day', 'price_history', 'CL', '1day', 'future', '20240422'),
+        )
+
+    def test_parses_tick_table(self):
+        self.assertEqual(
+            parse_table('SPX_index_ticks'),
+            TableIdentity('SPX_index_ticks', 'ticks', 'SPX', 'ticks', 'index', None),
+        )
+
+    def test_returns_none_for_foreign_or_malformed_tables(self):
+        for name in (
+            '00-lookup_symbolRecords',
+            '00-tick_sessions',
+            'vix_1day',
+            'SPY_stock_1day_corrupt_20260101120000',
+            'SPY_corrupt_20260101',
+            'SPX_stock_ticks',
+            'SPY_abc_1day',
+        ):
+            with self.subTest(name=name):
+                self.assertIsNone(parse_table(name))
+
+    def test_representative_names_round_trip(self):
+        names = (
+            'AAL_stock_1min',
+            'SPX_index_1day',
+            'VIX_202401_1day',
+            'CL_20240422_1day',
+            'SPX_index_ticks',
+        )
+        for name in names:
+            with self.subTest(name=name):
+                identity = parse_table(name)
+                self.assertIsNotNone(identity)
+                if identity.family == 'ticks':
+                    rebuilt = tick_table(identity.symbol)
+                elif identity.instrument_type == 'future':
+                    rebuilt = futures_table(identity.symbol, identity.expiry, identity.interval)
+                else:
+                    rebuilt = price_history_table(identity.symbol, identity.interval)
+                self.assertEqual(rebuilt, name)
