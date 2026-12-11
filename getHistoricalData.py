@@ -645,7 +645,7 @@ def updatePreHistoricData(ibkr, should_yield=None):
 
     # Process one symbol at a time; 
     # exhaust all intervals before moving to the next symbol
-    for symbol, symbol_rows in lookupTable.groupby('symbol', sort=True):
+    for symbol, symbol_rows in lookupTable.groupby('symbol', sort=False):
         if should_yield and should_yield():
             return True
         if symbol not in symbol_earliest_ts_cache:
