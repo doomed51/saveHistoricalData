@@ -158,8 +158,9 @@ caught and treated as lane failures.
 - Timed stock and tick lanes run to completion; only idle and futures-weekly
   work is unit-budgeted.
 - Collectors keep their best-effort internals. The scheduler verifies outcomes
-  (SPX bar, active futures latest bars, tick target session) and retries. No
-  change to swallowed-error behavior inside the collectors.
+  (SPX bar for stocks, the active futures queue being complete, tick target
+  session) and retries. No change to swallowed-error behavior inside the
+  collectors.
 - The futures queue is split by expiry: active contracts for the weekly lane,
   expired contracts for idle backfill. Term structure rebuilds after the active
   pass only.
