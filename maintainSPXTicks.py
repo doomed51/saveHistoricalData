@@ -7,7 +7,6 @@ orchestration, and the pure session and timestamp conversions they use.
 import argparse
 import contextlib
 import datetime
-import logging
 import math
 import os
 import sys
@@ -17,6 +16,7 @@ from zoneinfo import ZoneInfo
 import pandas as pd
 from ib_insync import Index
 
+import app_logging
 import config
 import interface_ibkr
 from process_lock import acquire_lock, release_lock
@@ -61,7 +61,6 @@ _DAILY_PROCESS_DAYS = 7
 
 LOG_DIRECTORY = 'logs'
 LOGGER_NAME = 'spx_ticks'
-_LOG_FORMAT = '%(asctime)s %(levelname)s %(message)s'
 
 _ERROR = 'error'
 _WARNING = 'warning'
@@ -482,12 +481,35 @@ def _collect_sessions(ibkr, conn, contract, sessions, deadline=None,
             stopped_early = True
             break
         statuses.append(state['status'])
+        _log_session_completed(state, session)
         processed += 1
         if should_yield is not None and should_yield():
             stopped_early = True
             break
 
     return processed, statuses, stopped_early
+
+
+def _log_session_completed(state, session=None):
+    session_date = state.get('session_date')
+    if session_date is None and session is not None:
+        session_date = session.get('session_date')
+    fields = {
+        'session': session_date,
+        'status': state.get('status'),
+        'requests': state.get('requests', 0),
+        'tick_count': state.get('tick_count', 0),
+        'attempts': state.get('attempts', 0),
+    }
+    last_error = state.get('last_error')
+    if last_error:
+        fields['last_error'] = last_error
+    app_logging.info(
+        LOGGER_NAME,
+        'tick.session_completed',
+        'tick session completed',
+        **fields,
+    )
 
 
 def _job_summary(job, start_date, end_date, processed, skipped, statuses,
@@ -679,6 +701,7 @@ def run_repair(ibkr, conn, contract, findings, include_warnings=False,
             ibkr, conn, contract, session, force=True, resume=False
         )
         statuses.append(state['status'])
+        _log_session_completed(state, session)
         processed += 1
 
     counts = {}
@@ -760,37 +783,6 @@ def status_summary(conn, symbol=config.tick_symbol):
     }
 
 
-def configure_logging(log_directory=None, now_et=None):
-    """Configure console and append-only daily file logging for CLI runs.
-
-    The log file is ``<log_directory>/spx_ticks_YYYYMMDD.log`` in Eastern
-    time, and ``log_directory`` defaults to :data:`LOG_DIRECTORY`. Returns the
-    log file path. Existing handlers on this module's logger are closed first.
-    """
-    directory = LOG_DIRECTORY if log_directory is None else log_directory
-    moment = _now_et() if now_et is None else _et_naive(now_et)
-    os.makedirs(directory, exist_ok=True)
-    path = os.path.join(
-        directory, 'spx_ticks_%s.log' % moment.strftime('%Y%m%d')
-    )
-
-    logger = logging.getLogger(LOGGER_NAME)
-    logger.setLevel(logging.INFO)
-    logger.propagate = False
-    for handler in list(logger.handlers):
-        handler.close()
-        logger.removeHandler(handler)
-
-    formatter = logging.Formatter(_LOG_FORMAT)
-    console = logging.StreamHandler()
-    console.setFormatter(formatter)
-    logfile = logging.FileHandler(path, mode='a', encoding='utf-8')
-    logfile.setFormatter(formatter)
-    logger.addHandler(console)
-    logger.addHandler(logfile)
-    return path
-
-
 def _latest_completed_session(now_et=None):
     """Return the latest NYSE session date whose close has been reached."""
     moment = _now_et() if now_et is None else _et_naive(now_et)
@@ -859,9 +851,13 @@ def _write_resources(db_path):
             if ibkr is not None:
                 try:
                     ibkr.disconnect()
-                except Exception:
-                    logging.getLogger(LOGGER_NAME).exception(
-                        'IBKR disconnect failed'
+                except Exception as exc:
+                    app_logging.warn(
+                        LOGGER_NAME,
+                        'tick.disconnect_failed',
+                        'IBKR disconnect failed',
+                        error_type=type(exc).__name__,
+                        error=str(exc) or type(exc).__name__,
                     )
             if conn is not None:
                 conn.close()
@@ -884,53 +880,92 @@ def _severity_counts(findings):
     return counts
 
 
-def _log_job(logger, summary):
-    logger.info(
-        '%s %s..%s processed=%d skipped=%d stopped_early=%s statuses=%s',
-        summary['job'], summary['start_date'], summary['end_date'],
-        summary['processed'], summary['skipped'], summary['stopped_early'],
-        summary['status_counts'],
+def log_run_completed(summary=None, *, command=None, start_date=None,
+                      end_date=None):
+    """Emit a ``tick.run_completed`` record for a finished tick run.
+
+    Missing summary fields fall back to record defaults. ``command``,
+    ``start_date``, and ``end_date`` fill values the summary does not
+    contain.
+    """
+    summary = summary or {}
+    app_logging.info(
+        LOGGER_NAME,
+        'tick.run_completed',
+        'tick run completed',
+        command=summary.get('job') if command is None else command,
+        start_date=summary.get('start_date', start_date),
+        end_date=summary.get('end_date', end_date),
+        processed=summary.get('processed', 0),
+        skipped=summary.get('skipped', 0),
+        stopped_early=summary.get('stopped_early', False),
+        status_counts=summary.get('status_counts', {}),
     )
 
 
-def _log_status(logger, summary):
-    logger.info(
-        'status symbol=%s sessions=%d ticks=%d db_size_bytes=%s',
-        summary['symbol'], summary['sessions'], summary['tick_rows'],
-        summary['db_size_bytes'],
-    )
-    logger.info('status counts=%s', summary['status_counts'])
-    logger.info(
-        'status complete sessions: earliest=%s latest=%s',
-        summary['earliest_complete'], summary['latest_complete'],
+def _log_status(summary):
+    app_logging.info(
+        LOGGER_NAME,
+        'tick.status',
+        'tick status summary',
+        symbol=summary['symbol'],
+        sessions=summary['sessions'],
+        tick_rows=summary['tick_rows'],
+        db_size_bytes=summary['db_size_bytes'],
+        status_counts=summary['status_counts'],
+        earliest_complete=summary['earliest_complete'],
+        latest_complete=summary['latest_complete'],
     )
 
 
-def _log_findings(logger, start_date, end_date, findings):
-    logger.info(
-        'audit %s..%s findings=%d severity=%s',
-        start_date, end_date, len(findings), _severity_counts(findings),
+def _log_audit_summary(start_date, end_date, findings):
+    app_logging.info(
+        LOGGER_NAME,
+        'tick.audit_summary',
+        'tick audit summary',
+        start_date=start_date,
+        end_date=end_date,
+        findings=len(findings),
+        severity=_severity_counts(findings),
     )
+
+
+def _log_audit_findings(findings):
     for row in findings.itertuples(index=False):
-        level = {
-            'error': logging.ERROR,
-            'warning': logging.WARNING,
-        }.get(row.severity, logging.INFO)
-        logger.log(
-            level, '%s %s: %s', row.session_date, row.finding, row.detail
-        )
+        fields = {
+            'session_date': row.session_date,
+            'finding': row.finding,
+            'detail': row.detail,
+            'severity': row.severity,
+        }
+        message = '%s %s' % (row.session_date, row.finding)
+        if row.severity == _ERROR:
+            app_logging.error(
+                LOGGER_NAME, 'tick.audit_finding', message, **fields
+            )
+        elif row.severity == _WARNING:
+            app_logging.warn(
+                LOGGER_NAME, 'tick.audit_finding', message, **fields
+            )
+        else:
+            app_logging.info(
+                LOGGER_NAME, 'tick.audit_finding', message, **fields
+            )
 
 
-def _log_repair(logger, summary):
-    logger.info(
-        'repair %s..%s sessions=%s processed=%d statuses=%s cleanup=%s',
-        summary['start_date'], summary['end_date'], summary['sessions'],
-        summary['processed'], summary['status_counts'], summary['cleanup'],
+def _log_repair(summary):
+    app_logging.info(
+        LOGGER_NAME,
+        'tick.repair_summary',
+        'tick repair summary',
+        start_date=summary.get('start_date'),
+        end_date=summary.get('end_date'),
+        sessions=summary.get('sessions', []),
+        processed=summary.get('processed', 0),
+        status_counts=summary.get('status_counts', {}),
+        cleanup=summary.get('cleanup', {}),
     )
-    _log_findings(
-        logger, summary['start_date'], summary['end_date'],
-        summary['findings'],
-    )
+    _log_audit_findings(summary['findings'])
 
 
 def _iso_date(value):
@@ -1003,29 +1038,37 @@ def _build_parser():
 def main(argv=None):
     """Run one maintenance command and return a process exit code."""
     args = _build_parser().parse_args(argv)
-    configure_logging()
-    logger = logging.getLogger(LOGGER_NAME)
-    logger.info('command=%s db=%s', args.command, args.db_path)
     try:
+        app_logging.configure(
+            os.path.join(LOG_DIRECTORY, 'spx_ticks.log'), LOGGER_NAME
+        )
+        app_logging.info(
+            LOGGER_NAME,
+            'tick.command_started',
+            'tick command started',
+            command=args.command,
+            db=args.db_path,
+        )
         if args.command == 'status':
             conn = connect_ticks(args.db_path, readonly=True)
             try:
                 summary = status_summary(conn)
             finally:
                 conn.close()
-            _log_status(logger, summary)
+            _log_status(summary)
             return 0
 
         if args.command == 'audit':
             start_date, end_date = _resolve_range(args)
             findings = _read_audit(args.db_path, start_date, end_date)
-            _log_findings(logger, start_date, end_date, findings)
+            _log_audit_summary(start_date, end_date, findings)
+            _log_audit_findings(findings)
             return audit_exit_code(findings, strict=args.strict)
 
         if args.command == 'daily':
             with _write_resources(args.db_path) as (ibkr, conn, contract):
                 summary = run_daily(ibkr, conn, contract)
-            _log_job(logger, summary)
+            log_run_completed(summary)
             return 0
 
         if args.command == 'backfill':
@@ -1035,7 +1078,7 @@ def main(argv=None):
                     ibkr, conn, contract, start_date, end_date,
                     max_runtime_minutes=args.max_runtime_minutes,
                 )
-            _log_job(logger, summary)
+            log_run_completed(summary)
             return 0
 
         if args.command == 'repair':
@@ -1047,12 +1090,18 @@ def main(argv=None):
                     include_warnings=args.include_warnings,
                     force_unavailable=args.force_unavailable,
                 )
-            _log_repair(logger, summary)
+            _log_repair(summary)
             return audit_exit_code(summary['findings'], strict=args.strict)
 
         raise ValueError('unknown command %r' % args.command)
-    except Exception:
-        logger.exception('%s failed', args.command)
+    except Exception as exc:
+        app_logging.error(
+            LOGGER_NAME,
+            'tick.command_failed',
+            'tick command failed',
+            exception=exc,
+            command=args.command,
+        )
         return 1
     except KeyboardInterrupt:
         raise
@@ -1060,11 +1109,12 @@ def main(argv=None):
         # ``interface_ibkr`` helpers call ``exit()`` on connection and socket
         # failures, which raises ``SystemExit`` and would otherwise terminate
         # an unattended run with status 0.
-        detail = '' if getattr(exc, 'code', None) is None else (
-            ' (exit code %s)' % exc.code
-        )
-        logger.error(
-            '%s failed: %s%s', args.command, type(exc).__name__, detail
+        app_logging.error(
+            LOGGER_NAME,
+            'tick.command_failed',
+            'tick command failed',
+            exception=exc,
+            command=args.command,
         )
         return 1
 

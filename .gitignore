@@ -167,6 +167,7 @@ tests/
 !/test_maintenance_schedule.py
 !/test_maintenance_runners.py
 !/test_maintainAll.py
+!/test_app_logging.py
 
 # isolated worktrees
 .worktrees/

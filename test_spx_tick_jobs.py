@@ -1,5 +1,9 @@
+import contextlib
 import datetime
+import io
+import json
 import logging
+import logging.handlers
 import os
 import pathlib
 import tempfile
@@ -31,6 +35,20 @@ from maintainSPXTicks import (
 )
 
 SYMBOL = config.tick_symbol
+
+
+def _read_ndjson(path):
+    with open(path, encoding='utf-8') as handle:
+        return [json.loads(line) for line in handle if line.strip()]
+
+
+def _reset_tick_logger():
+    logger = logging.getLogger(maintainSPXTicks.LOGGER_NAME)
+    for handler in list(logger.handlers):
+        handler.close()
+        logger.removeHandler(handler)
+    logger.setLevel(logging.NOTSET)
+    logger.propagate = True
 
 
 def _save_session(conn, session_date, status):
@@ -732,25 +750,24 @@ class CliTestCase(unittest.TestCase):
         self._dir = tempfile.TemporaryDirectory()
         self.addCleanup(self._dir.cleanup)
         self.db_path = os.path.join(self._dir.name, 'ticks.db')
+        self.log_directory = os.path.join(self._dir.name, 'logs')
+        self.log_path = os.path.join(self.log_directory, 'spx_ticks.log')
         conn = connect_ticks(self.db_path)
         try:
             ensure_schema(conn, symbol=SYMBOL)
         finally:
             conn.close()
-        settings = patch.object(
-            maintainSPXTicks,
-            'configure_logging',
-            side_effect=self._keep_logs_out_of_the_repository,
+        directory = patch.object(
+            maintainSPXTicks, 'LOG_DIRECTORY', self.log_directory
         )
-        settings.start()
-        self.addCleanup(settings.stop)
+        directory.start()
+        self.addCleanup(directory.stop)
+        self.addCleanup(_reset_tick_logger)
 
-    @staticmethod
-    def _keep_logs_out_of_the_repository(*args, **kwargs):
-        logger = logging.getLogger(maintainSPXTicks.LOGGER_NAME)
-        logger.handlers = [logging.NullHandler()]
-        logger.propagate = False
-        return None
+    def _records(self):
+        if not os.path.exists(self.log_path):
+            return []
+        return _read_ndjson(self.log_path)
 
     def _seed_clean_session(self, session_date):
         conn = connect_ticks(self.db_path)
@@ -901,8 +918,99 @@ class TestCliBackfill(CliTestCase):
         self.assertEqual(code, 1)
         self.assertFalse(os.path.exists(self.db_path + '.lock'))
         self.assertEqual(fake.disconnects, 1)
+        failures = [
+            record
+            for record in self._records()
+            if record['event'] == 'tick.command_failed'
+        ]
+        self.assertEqual(len(failures), 1)
+        failure = failures[0]
+        self.assertEqual(failure['level'], 'ERROR')
+        self.assertEqual(failure['command'], 'backfill')
+        self.assertEqual(failure['error_type'], 'RuntimeError')
+        self.assertEqual(failure['error'], 'request failed')
+        self.assertIn(
+            'Traceback (most recent call last):', failure['traceback']
+        )
+        self.assertIn('RuntimeError: request failed', failure['traceback'])
 
-    def test_connection_exit_returns_one_and_logs_an_error(self):
+    def test_disconnect_failure_is_a_warn_without_failing_the_command(self):
+        class DisconnectFailingIbkr(FakeIbkr):
+            def disconnect(self):
+                super().disconnect()
+                raise RuntimeError('disconnect boom')
+
+        argv = [
+            '--backfill',
+            '--start', '2026-11-16',
+            '--end', '2026-11-20',
+            '--db-path', self.db_path,
+        ]
+        fake = DisconnectFailingIbkr()
+        with patch.object(
+            interface_ibkr, 'setupConnection', return_value=fake
+        ), patch.object(
+            maintainSPXTicks,
+            'run_backfill',
+            return_value=_job_fixture(
+                start_date='2026-11-16', end_date='2026-11-20'
+            ),
+        ):
+            code = main(argv)
+
+        self.assertEqual(code, 0)
+        self.assertFalse(os.path.exists(self.db_path + '.lock'))
+        warnings = [
+            record
+            for record in self._records()
+            if record['event'] == 'tick.disconnect_failed'
+        ]
+        self.assertEqual(len(warnings), 1)
+        warning = warnings[0]
+        self.assertEqual(warning['level'], 'WARN')
+        self.assertEqual(warning['error_type'], 'RuntimeError')
+        self.assertEqual(warning['error'], 'disconnect boom')
+        self.assertNotIn('traceback', warning)
+
+    def test_disconnect_failure_with_empty_message_records_error_type(self):
+        class SilentDisconnectFailure(FakeIbkr):
+            def disconnect(self):
+                super().disconnect()
+                raise RuntimeError()
+
+        argv = [
+            '--backfill',
+            '--start', '2026-11-16',
+            '--end', '2026-11-20',
+            '--db-path', self.db_path,
+        ]
+        with patch.object(
+            interface_ibkr,
+            'setupConnection',
+            return_value=SilentDisconnectFailure(),
+        ), patch.object(
+            maintainSPXTicks,
+            'run_backfill',
+            return_value=_job_fixture(
+                start_date='2026-11-16', end_date='2026-11-20'
+            ),
+        ):
+            code = main(argv)
+
+        self.assertEqual(code, 0)
+        warnings = [
+            record
+            for record in self._records()
+            if record['event'] == 'tick.disconnect_failed'
+        ]
+        self.assertEqual(len(warnings), 1)
+        warning = warnings[0]
+        self.assertEqual(warning['level'], 'WARN')
+        self.assertEqual(warning['error_type'], 'RuntimeError')
+        self.assertEqual(warning['error'], 'RuntimeError')
+        self.assertNotIn('traceback', warning)
+
+    def test_connection_exit_returns_one_and_records_command_failure(self):
         argv = [
             '--backfill',
             '--start', '2026-11-16',
@@ -911,23 +1019,29 @@ class TestCliBackfill(CliTestCase):
         ]
 
         with patch.object(
-            interface_ibkr, 'setupConnection', side_effect=SystemExit()
-        ), patch.object(
-            maintainSPXTicks, 'configure_logging', return_value=None
-        ), self.assertLogs(
-            maintainSPXTicks.LOGGER_NAME, level='ERROR'
-        ) as logged:
+            interface_ibkr,
+            'setupConnection',
+            side_effect=SystemExit('connection exited'),
+        ):
             code = main(argv)
 
         self.assertEqual(code, 1)
         self.assertFalse(os.path.exists(self.db_path + '.lock'))
-        self.assertTrue(
-            any(
-                'backfill failed' in line and 'SystemExit' in line
-                for line in logged.output
-            ),
-            logged.output,
+        failures = [
+            record
+            for record in self._records()
+            if record['event'] == 'tick.command_failed'
+        ]
+        self.assertEqual(len(failures), 1)
+        failure = failures[0]
+        self.assertEqual(failure['level'], 'ERROR')
+        self.assertEqual(failure['command'], 'backfill')
+        self.assertEqual(failure['error_type'], 'SystemExit')
+        self.assertEqual(failure['error'], 'connection exited')
+        self.assertIn(
+            'Traceback (most recent call last):', failure['traceback']
         )
+        self.assertIn('SystemExit: connection exited', failure['traceback'])
 
     def test_a_held_lock_aborts_before_connecting(self):
         handle = acquire_lock(self.db_path + '.lock')
@@ -1141,47 +1255,349 @@ class TestCliRepair(CliTestCase):
             self.assertEqual(main(argv + ['--strict']), 1)
 
 
-class TestCliLogging(unittest.TestCase):
-    def setUp(self):
-        self._dir = tempfile.TemporaryDirectory()
-        self.addCleanup(self._dir.cleanup)
-        self.db_path = os.path.join(self._dir.name, 'ticks.db')
-        self.log_directory = os.path.join(self._dir.name, 'logs')
-        conn = connect_ticks(self.db_path)
-        try:
-            ensure_schema(conn, symbol=SYMBOL)
-        finally:
-            conn.close()
-        directory = patch.object(
-            maintainSPXTicks, 'LOG_DIRECTORY', self.log_directory
-        )
-        directory.start()
-        self.addCleanup(directory.stop)
-        self.addCleanup(self._close_handlers)
-
-    @staticmethod
-    def _close_handlers():
-        logger = logging.getLogger(maintainSPXTicks.LOGGER_NAME)
-        for handler in list(logger.handlers):
-            handler.close()
-            logger.removeHandler(handler)
-
-    def test_cli_runs_append_to_a_daily_log_file(self):
+class TestCliLogging(CliTestCase):
+    def test_status_runs_append_ndjson_to_rotating_log_and_stderr(self):
         argv = ['--status', '--db-path', self.db_path]
-        log_path = os.path.join(self.log_directory, 'spx_ticks_20261119.log')
+        stderr = io.StringIO()
+
+        with contextlib.redirect_stderr(stderr):
+            self.assertEqual(main(argv), 0)
+            self.assertTrue(os.path.exists(self.log_path))
+            self.assertEqual(main(argv), 0)
+
+        self.assertEqual(os.listdir(self.log_directory), ['spx_ticks.log'])
+        records = self._records()
+        self.assertEqual(
+            [record['event'] for record in records],
+            ['tick.command_started', 'tick.status'] * 2,
+        )
+        for record in records:
+            self.assertEqual(record['level'], 'INFO')
+            self.assertIn('ts', record)
+        started = records[0]
+        self.assertEqual(started['command'], 'status')
+        self.assertEqual(started['db'], self.db_path)
+        status = records[1]
+        self.assertEqual(status['symbol'], SYMBOL)
+        self.assertEqual(status['sessions'], 0)
+        self.assertEqual(status['tick_rows'], 0)
+        self.assertGreater(status['db_size_bytes'], 0)
+        self.assertEqual(status['status_counts'], {})
+        self.assertIsNone(status['earliest_complete'])
+        self.assertIsNone(status['latest_complete'])
+
+        stderr_lines = [
+            line
+            for line in stderr.getvalue().splitlines()
+            if line.strip()
+        ]
+        self.assertEqual(len(stderr_lines), 4)
+        stderr_records = [json.loads(line) for line in stderr_lines]
+        self.assertEqual(
+            [record['event'] for record in stderr_records],
+            [record['event'] for record in records],
+        )
+        handlers = logging.getLogger(maintainSPXTicks.LOGGER_NAME).handlers
+        file_handlers = [
+            handler
+            for handler in handlers
+            if isinstance(
+                handler, logging.handlers.TimedRotatingFileHandler
+            )
+        ]
+        self.assertEqual(len(file_handlers), 1)
+        self.assertEqual(
+            os.path.abspath(file_handlers[0].baseFilename),
+            os.path.abspath(self.log_path),
+        )
+
+    def test_audit_records_summary_and_findings_at_severity_levels(self):
+        findings = pd.DataFrame(
+            [
+                {
+                    'session_date': '2026-11-16',
+                    'severity': 'error',
+                    'finding': 'failed',
+                    'detail': 'missing rows',
+                },
+                {
+                    'session_date': '2026-11-17',
+                    'severity': 'warning',
+                    'finding': 'gap',
+                    'detail': 'gap at midday',
+                },
+                {
+                    'session_date': '2026-11-18',
+                    'severity': 'info',
+                    'finding': 'unavailable',
+                    'detail': 'no data',
+                },
+            ],
+            columns=['session_date', 'severity', 'finding', 'detail'],
+        )
+        argv = [
+            '--audit',
+            '--start', '2026-11-16',
+            '--end', '2026-11-18',
+            '--db-path', self.db_path,
+        ]
 
         with patch.object(
-            maintainSPXTicks,
-            '_now_et',
-            return_value=datetime.datetime(2026, 11, 19, 10, 0),
+            interface_ibkr, 'setupConnection', side_effect=AssertionError
+        ), patch.object(
+            maintainSPXTicks, 'audit_sessions', return_value=findings
         ):
-            self.assertEqual(main(argv), 0)
-            self.assertTrue(os.path.exists(log_path))
-            self.assertEqual(main(argv), 0)
+            code = main(argv)
 
-        with open(log_path, encoding='utf-8') as handle:
-            contents = handle.read()
-        self.assertEqual(contents.count('command=status'), 2)
+        self.assertEqual(code, 1)
+        records = self._records()
+        self.assertEqual(
+            [record['event'] for record in records],
+            [
+                'tick.command_started',
+                'tick.audit_summary',
+                'tick.audit_finding',
+                'tick.audit_finding',
+                'tick.audit_finding',
+            ],
+        )
+        summary = records[1]
+        self.assertEqual(summary['level'], 'INFO')
+        self.assertEqual(summary['start_date'], '2026-11-16')
+        self.assertEqual(summary['end_date'], '2026-11-18')
+        self.assertEqual(summary['findings'], 3)
+        self.assertEqual(
+            summary['severity'], {'error': 1, 'warning': 1, 'info': 1}
+        )
+        expected = [
+            ('ERROR', '2026-11-16', 'failed', 'missing rows', 'error'),
+            ('WARN', '2026-11-17', 'gap', 'gap at midday', 'warning'),
+            ('INFO', '2026-11-18', 'unavailable', 'no data', 'info'),
+        ]
+        for record, (level, session_date, finding, detail, severity) in zip(
+            records[2:], expected
+        ):
+            self.assertEqual(record['level'], level)
+            self.assertEqual(record['session_date'], session_date)
+            self.assertEqual(record['finding'], finding)
+            self.assertEqual(record['detail'], detail)
+            self.assertEqual(record['severity'], severity)
+            self.assertNotIn('traceback', record)
+
+    def test_repair_records_summary_and_findings(self):
+        audit_findings = _findings(('2026-11-18', 'error', 'failed'))
+        repaired_findings = _findings(
+            ('2026-11-18', 'warning', 'gap'),
+            ('2026-11-19', 'info', 'unavailable'),
+        )
+        summary = {
+            'job': 'repair',
+            'start_date': '2026-11-18',
+            'end_date': '2026-11-19',
+            'sessions': ['2026-11-18', '2026-11-19'],
+            'processed': 1,
+            'status_counts': {'complete': 1},
+            'cleanup': {'invalid_rows': 1, 'unexpected_rows': 0},
+            'findings': repaired_findings,
+        }
+        argv = [
+            '--repair',
+            '--start', '2026-11-16',
+            '--end', '2026-11-20',
+            '--db-path', self.db_path,
+        ]
+
+        with patch.object(
+            interface_ibkr, 'setupConnection', return_value=FakeIbkr()
+        ), patch.object(
+            maintainSPXTicks, 'audit_sessions', return_value=audit_findings
+        ), patch.object(
+            maintainSPXTicks, 'run_repair', return_value=summary
+        ):
+            code = main(argv)
+
+        self.assertEqual(code, 0)
+        records = self._records()
+        self.assertEqual(
+            [record['event'] for record in records],
+            [
+                'tick.command_started',
+                'tick.repair_summary',
+                'tick.audit_finding',
+                'tick.audit_finding',
+            ],
+        )
+        repair = records[1]
+        self.assertEqual(repair['level'], 'INFO')
+        for key in (
+            'start_date', 'end_date', 'sessions', 'processed',
+            'status_counts', 'cleanup',
+        ):
+            self.assertEqual(repair[key], summary[key])
+        self.assertEqual(
+            [(record['level'], record['severity']) for record in records[2:]],
+            [('WARN', 'warning'), ('INFO', 'info')],
+        )
+        for record, expected in zip(records[2:], repaired_findings.itertuples()):
+            self.assertEqual(record['session_date'], expected.session_date)
+            self.assertEqual(record['finding'], expected.finding)
+
+    def test_repair_emits_session_completed_for_reprocessed_sessions(self):
+        audit_findings = _findings(('2026-11-18', 'error', 'failed'))
+
+        def fake_collect(ibkr, conn, contract, session, **kwargs):
+            return {
+                'session_date': session['session_date'],
+                'status': 'complete',
+                'requests': 3,
+                'tick_count': 7,
+                'attempts': 1,
+                'last_error': None,
+            }
+
+        argv = [
+            '--repair',
+            '--start', '2026-11-16',
+            '--end', '2026-11-20',
+            '--db-path', self.db_path,
+        ]
+        with patch.object(
+            interface_ibkr, 'setupConnection', return_value=FakeIbkr()
+        ), patch.object(
+            maintainSPXTicks,
+            'audit_sessions',
+            side_effect=[audit_findings, _empty_findings()],
+        ), patch.object(
+            maintainSPXTicks, 'collect_session', side_effect=fake_collect
+        ):
+            code = main(argv)
+
+        self.assertEqual(code, 0)
+        records = self._records()
+        events = [record['event'] for record in records]
+        self.assertEqual(events[0], 'tick.command_started')
+        self.assertIn('tick.session_completed', events)
+        self.assertIn('tick.repair_summary', events)
+        progress = [
+            record
+            for record in records
+            if record['event'] == 'tick.session_completed'
+        ]
+        self.assertEqual(len(progress), 1)
+        record = progress[0]
+        self.assertEqual(record['level'], 'INFO')
+        self.assertEqual(record['session'], '2026-11-18')
+        self.assertEqual(record['status'], 'complete')
+        self.assertEqual(record['requests'], 3)
+        self.assertEqual(record['tick_count'], 7)
+        self.assertEqual(record['attempts'], 1)
+        self.assertNotIn('last_error', record)
+
+    def test_backfill_records_session_progress_and_run_completed(self):
+        self._seed_clean_session('2026-11-16')
+        states = {
+            '2026-11-17': {
+                'status': 'complete',
+                'requests': 2,
+                'tick_count': 10,
+                'attempts': 1,
+                'last_error': None,
+            },
+            '2026-11-18': {
+                'status': 'failed',
+                'requests': 1,
+                'tick_count': 0,
+                'attempts': 0,
+                'last_error': '502: reconnect',
+            },
+        }
+
+        def fake_collect(ibkr, conn, contract, session, **kwargs):
+            state = {'session_date': session['session_date']}
+            state.update(states[session['session_date']])
+            return state
+
+        argv = [
+            '--backfill',
+            '--start', '2026-11-16',
+            '--end', '2026-11-18',
+            '--db-path', self.db_path,
+        ]
+        with patch.object(
+            interface_ibkr, 'setupConnection', return_value=FakeIbkr()
+        ), patch.object(
+            maintainSPXTicks, 'collect_session', side_effect=fake_collect
+        ):
+            code = main(argv)
+
+        self.assertEqual(code, 0)
+        records = self._records()
+        events = [record['event'] for record in records]
+        self.assertEqual(events[0], 'tick.command_started')
+        self.assertEqual(events[-1], 'tick.run_completed')
+        progress = [
+            record
+            for record in records
+            if record['event'] == 'tick.session_completed'
+        ]
+        self.assertEqual(
+            [record['session'] for record in progress],
+            ['2026-11-17', '2026-11-18'],
+        )
+        first, second = progress
+        self.assertEqual(first['level'], 'INFO')
+        self.assertEqual(first['status'], 'complete')
+        self.assertEqual(first['requests'], 2)
+        self.assertEqual(first['tick_count'], 10)
+        self.assertEqual(first['attempts'], 1)
+        self.assertNotIn('last_error', first)
+        self.assertEqual(second['status'], 'failed')
+        self.assertEqual(second['last_error'], '502: reconnect')
+        completed = records[-1]
+        self.assertEqual(completed['level'], 'INFO')
+        self.assertEqual(completed['command'], 'backfill')
+        self.assertEqual(completed['start_date'], '2026-11-16')
+        self.assertEqual(completed['end_date'], '2026-11-18')
+        self.assertEqual(completed['processed'], 2)
+        self.assertEqual(completed['skipped'], 1)
+        self.assertFalse(completed['stopped_early'])
+        self.assertEqual(
+            completed['status_counts'], {'complete': 1, 'failed': 1}
+        )
+
+    def test_daily_records_run_completed(self):
+        summary = _job_fixture(
+            job='daily', start_date='2026-11-12', end_date='2026-11-18'
+        )
+        summary.update(
+            processed=2,
+            skipped=1,
+            stopped_early=False,
+            status_counts={'complete': 2},
+        )
+        argv = ['--daily', '--db-path', self.db_path]
+
+        with patch.object(
+            interface_ibkr, 'setupConnection', return_value=FakeIbkr()
+        ), patch.object(
+            maintainSPXTicks, 'run_daily', return_value=summary
+        ):
+            code = main(argv)
+
+        self.assertEqual(code, 0)
+        records = self._records()
+        self.assertEqual(
+            [record['event'] for record in records],
+            ['tick.command_started', 'tick.run_completed'],
+        )
+        completed = records[1]
+        self.assertEqual(completed['level'], 'INFO')
+        self.assertEqual(completed['command'], 'daily')
+        for key in (
+            'start_date', 'end_date', 'processed', 'skipped',
+            'stopped_early', 'status_counts',
+        ):
+            self.assertEqual(completed[key], summary[key])
 
 
 if __name__ == '__main__':

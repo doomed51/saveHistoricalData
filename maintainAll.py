@@ -3,18 +3,17 @@
 import argparse
 import contextlib
 import datetime
-import logging
 import os
 import signal
 import sqlite3
 import sys
 import threading
 import time
-from logging.handlers import TimedRotatingFileHandler
 from zoneinfo import ZoneInfo
 
 os.environ['NO_COLOR'] = '1'
 
+import app_logging
 import config
 import interface_ibkr
 from maintenance_runners import (
@@ -53,12 +52,18 @@ IDLE_COMPLETE_RECHECK_MINUTES = 60
 CONNECTION_REFRESH_SECONDS = 30 * 60
 LOG_DIR = 'logs'
 _FALLBACK_STATE_DB = 'X:/data/ibkr/maintenance_state.db'
-
-logger = logging.getLogger('maintain_all')
+LOGGER_NAME = 'maintain_all'
+_SPX_LOGGER_NAME = 'spx_ticks'
+_CONFIGURED_LOGGERS = (LOGGER_NAME, _SPX_LOGGER_NAME)
 
 
 def eastern_now():
     return datetime.datetime.now(EASTERN)
+
+
+def _elapsed_ms(started_at):
+    elapsed = (time.monotonic() - started_at) * 1000.0
+    return round(max(0.0, elapsed), 3)
 
 
 class ConnectionManager:
@@ -95,8 +100,14 @@ class ConnectionManager:
         if client is not None:
             try:
                 client.disconnect()
-            except Exception:
-                pass
+            except Exception as exc:
+                app_logging.warn(
+                    LOGGER_NAME,
+                    'scheduler.disconnect_failed',
+                    'IBKR disconnect failed during invalidation',
+                    error_type=type(exc).__name__,
+                    error=str(exc) or type(exc).__name__,
+                )
 
     def close(self):
         self.invalidate()
@@ -282,7 +293,9 @@ class Scheduler:
             self.log_dir, '%s_%s.log' % (lane, eastern.strftime('%Y%m%d'))
         )
 
-    def _record_failure(self, work, now, error):
+    def _record_failure(
+        self, work, now, error, *, error_type, duration_ms
+    ):
         state = self.store.get(work.lane)
         next_attempt_at = now + retry_delay(state.attempt_count)
         self.store.record_failure(
@@ -292,22 +305,33 @@ class Scheduler:
             next_attempt_at,
             session=work.session,
         )
-        logger.info(
-            'retry lane=%s session=%s next_attempt_at=%s error=%s',
-            work.lane,
-            work.session,
-            next_attempt_at.isoformat(),
-            error,
+        app_logging.warn(
+            LOGGER_NAME,
+            'scheduler.retry',
+            'lane attempt failed; retry scheduled',
+            lane=work.lane,
+            session=work.session,
+            next_attempt_at=next_attempt_at.isoformat(),
+            error_type=error_type,
+            error=error,
+            duration_ms=duration_ms,
         )
 
     def _execute_work(self, work, now):
         self.store.record_attempt(work.lane, now, session=work.session)
-        logger.info('attempt lane=%s session=%s', work.lane, work.session)
+        app_logging.info(
+            LOGGER_NAME,
+            'scheduler.attempt',
+            'lane attempt started',
+            lane=work.lane,
+            session=work.session,
+        )
         should_yield = self._build_should_yield(work, now)
         used_shared_connection = False
         ibkr = None
         os.makedirs(self.log_dir, exist_ok=True)
         lane_log_path = self._lane_log_path(work.lane, now)
+        duration_ms = 0.0
 
         try:
             if work.requires_shared_ibkr:
@@ -317,7 +341,13 @@ class Scheduler:
                 used_shared_connection = True
             with open(lane_log_path, 'a', encoding='utf-8') as lane_log, \
                     contextlib.redirect_stdout(lane_log):
-                result = self.runners[work.lane](work, ibkr, should_yield)
+                started_at = time.monotonic()
+                try:
+                    result = self.runners[work.lane](
+                        work, ibkr, should_yield
+                    )
+                finally:
+                    duration_ms = _elapsed_ms(started_at)
         except KeyboardInterrupt:
             raise
         except BaseException as exc:
@@ -325,7 +355,11 @@ class Scheduler:
             if used_shared_connection and self.connections is not None:
                 self.connections.invalidate()
             self._record_failure(
-                work, completed_at, str(exc) or exc.__class__.__name__
+                work,
+                completed_at,
+                str(exc) or exc.__class__.__name__,
+                error_type=type(exc).__name__,
+                duration_ms=duration_ms,
             )
             return
 
@@ -344,48 +378,100 @@ class Scheduler:
                 details=details,
                 next_attempt_at=next_attempt_at,
             )
-            logger.info(
-                'success lane=%s session=%s', work.lane, work.session
+            app_logging.info(
+                LOGGER_NAME,
+                'scheduler.success',
+                'lane succeeded',
+                lane=work.lane,
+                session=work.session,
+                duration_ms=duration_ms,
             )
         elif result.status == 'progress':
             self.store.record_success(
                 work.lane, completed_at, session=None, details=details
             )
-            logger.info('progress lane=%s', work.lane)
+            app_logging.info(
+                LOGGER_NAME,
+                'scheduler.progress',
+                'lane made progress',
+                lane=work.lane,
+                duration_ms=duration_ms,
+            )
         elif result.status == 'retry':
             if used_shared_connection and self.connections is not None:
                 self.connections.invalidate()
-            self._record_failure(work, completed_at, result.error or 'retry')
+            self._record_failure(
+                work,
+                completed_at,
+                result.error or 'retry',
+                error_type=type(result).__name__,
+                duration_ms=duration_ms,
+            )
         else:
             if used_shared_connection and self.connections is not None:
                 self.connections.invalidate()
             self._record_failure(
-                work, completed_at, 'unknown lane status: %s' % result.status
+                work,
+                completed_at,
+                'unknown lane status: %s' % result.status,
+                error_type=type(result).__name__,
+                duration_ms=duration_ms,
             )
 
 
-def _make_logging_handler(log_dir):
-    os.makedirs(log_dir, exist_ok=True)
-    path = os.path.join(log_dir, 'maintain_all.log')
-    handler = TimedRotatingFileHandler(
-        path, when='midnight', backupCount=30, encoding='utf-8'
-    )
-    handler.setFormatter(
-        logging.Formatter('%(asctime)s %(levelname)s %(message)s')
-    )
-    logger.setLevel(logging.INFO)
-    logger.addHandler(handler)
-    return handler
-
-
 @contextlib.contextmanager
-def _run_logging():
-    handler = _make_logging_handler(LOG_DIR)
+def _scheduler_logging():
+    app_logging.configure(
+        os.path.join(LOG_DIR, 'maintain_all.log'),
+        *_CONFIGURED_LOGGERS,
+    )
     try:
         yield
     finally:
-        logger.removeHandler(handler)
-        handler.close()
+        app_logging._close_owned_handlers()
+
+
+def _emit_started(command, lane, state_path):
+    fields = {
+        'command': command,
+        'state_db': state_path,
+        'pid': os.getpid(),
+    }
+    if lane is not None:
+        fields['lane'] = lane
+    app_logging.info(
+        LOGGER_NAME,
+        'scheduler.started',
+        'scheduler started',
+        **fields,
+    )
+
+
+def _emit_stopped(command, stop_reason, started_at):
+    app_logging.info(
+        LOGGER_NAME,
+        'scheduler.stopped',
+        'scheduler stopped',
+        command=command,
+        stop_reason=stop_reason,
+        uptime_ms=_elapsed_ms(started_at),
+    )
+
+
+def _emit_unexpected_failure(command, exc, started):
+    if started:
+        event = 'scheduler.run_failed'
+        message = 'scheduler run failed'
+    else:
+        event = 'scheduler.startup_failed'
+        message = 'scheduler startup failed'
+    app_logging.error(
+        LOGGER_NAME,
+        event,
+        message,
+        exception=exc,
+        command=command,
+    )
 
 
 def _install_stop_handlers(stop):
@@ -431,11 +517,14 @@ def main(argv=None):
         print(format_status(read_states_readonly(state_path)))
         return 0
 
+    command = 'once' if args.once else 'run'
     clock = eastern_now
-
-    if args.once:
-        try:
-            with _run_logging():
+    stop = threading.Event()
+    started = False
+    started_at = None
+    try:
+        with _scheduler_logging():
+            try:
                 with process_lock(state_path + '.lock'):
                     store = StateStore(state_path)
                     connections = ConnectionManager()
@@ -446,48 +535,41 @@ def main(argv=None):
                             default_runners(clock),
                             connections=connections,
                             clock=clock,
-                            stop=threading.Event(),
+                            stop=stop,
                             log_dir=LOG_DIR,
                         )
-                        scheduler.run_once(args.once)
+                        started_at = time.monotonic()
+                        _emit_started(command, args.once, state_path)
+                        started = True
+                        if args.once:
+                            scheduler.run_once(args.once)
+                            stop_reason = 'completed'
+                        else:
+                            previous = _install_stop_handlers(stop)
+                            try:
+                                scheduler.run_forever()
+                            finally:
+                                _restore_stop_handlers(previous)
+                            stop_reason = (
+                                'signal' if stop.is_set() else 'completed'
+                            )
+                        _emit_stopped(command, stop_reason, started_at)
                     finally:
                         connections.close()
                         store.close()
-        except KeyboardInterrupt:
-            return 0
-        except (RuntimeError, OSError, sqlite3.Error) as exc:
-            print('maintainAll: %s' % exc, file=sys.stderr)
-            return 1
-        return 0
-
-    stop = threading.Event()
-    try:
-        with _run_logging():
-            with process_lock(state_path + '.lock'):
-                store = StateStore(state_path)
-                connections = ConnectionManager()
-                try:
-                    store.initialize()
-                    scheduler = Scheduler(
-                        store,
-                        default_runners(clock),
-                        connections=connections,
-                        clock=clock,
-                        stop=stop,
-                        log_dir=LOG_DIR,
+            except KeyboardInterrupt:
+                if started:
+                    _emit_stopped(
+                        command, 'keyboard_interrupt', started_at
                     )
-                    previous = _install_stop_handlers(stop)
-                    try:
-                        scheduler.run_forever()
-                    finally:
-                        _restore_stop_handlers(previous)
-                finally:
-                    connections.close()
-                    store.close()
+                return 0
+            except (RuntimeError, OSError, sqlite3.Error) as exc:
+                _emit_unexpected_failure(command, exc, started)
+                return 1
     except KeyboardInterrupt:
         return 0
     except (RuntimeError, OSError, sqlite3.Error) as exc:
-        print('maintainAll: %s' % exc, file=sys.stderr)
+        _emit_unexpected_failure(command, exc, started)
         return 1
     return 0
 

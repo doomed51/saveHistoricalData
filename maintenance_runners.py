@@ -194,7 +194,6 @@ def run_tick_backfill_unit(max_runtime_minutes, now, should_yield=None):
             status='retry',
             error=str(exc),
         )
-    tick.configure_logging(now_et=now_et)
     with tick._write_resources(config.dbname_ticks) as (tick_ib, conn, contract):
         summary = tick.run_backfill(
             tick_ib,
@@ -205,6 +204,9 @@ def run_tick_backfill_unit(max_runtime_minutes, now, should_yield=None):
             max_runtime_minutes=max_runtime_minutes,
             should_yield=should_yield,
         )
+    tick.log_run_completed(
+        summary, command='backfill', start_date=start_date, end_date=end_date
+    )
     status_counts = summary.get('status_counts', {})
     detail = {
         'start_date': start_date,
@@ -245,13 +247,13 @@ def run_tick_latest(now, session=None, should_yield=None):
     else:
         now_et = now.astimezone(EASTERN).replace(tzinfo=None)
 
-    tick.configure_logging(now_et=now_et)
     with tick._write_resources(config.dbname_ticks) as (tick_ib, conn, contract):
         summary = tick.run_daily(
             tick_ib, conn, contract, now_et=now_et,
             should_yield=should_yield,
         )
         status = _tick_session_status(conn, target)
+    tick.log_run_completed(summary, command='daily')
 
     if status in ('complete', 'unavailable'):
         return LaneResult(
