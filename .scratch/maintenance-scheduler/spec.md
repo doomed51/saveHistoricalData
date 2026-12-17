@@ -2,6 +2,7 @@
 
 Status: approved
 Date: 2026-12-11
+Amended: 2026-12-16 (tick latest precedes stock latest)
 Feature: maintenance-scheduler
 
 ## Intent
@@ -39,8 +40,8 @@ All times are America/New_York and DST-aware.
 
 | Lane | Due | Work | Success |
 |---|---|---|---|
+| Tick latest | 17:00 ET on a completed NYSE session; first attempt 17:15; selected before stock latest | `run_daily` | Target session is `complete` or `unavailable` |
 | Stock/index latest | 17:00 ET on a completed NYSE session; first attempt 17:15 | `updateRecords`, then one bounded Yahoo split-sync batch | SPX daily bar exists for the session |
-| Tick latest | Same session, after the stock lane attempted it | `run_daily` | Target session is `complete` or `unavailable` |
 | Futures weekly | 17:30 ET on the last CMES session of the week (Friday normally, Thursday when Friday is a holiday) | Active/near contracts only, forward fetch then gap fill | No non-complete active rows; then rebuild term structure |
 | Idle | Only when no timed lane is due or outstanding | Round-robin: stock prehistory chunk, expired-futures backfill chunk, tick backfill session | Progress checkpointed |
 
@@ -55,8 +56,8 @@ All times are America/New_York and DST-aware.
 
 ## Priority
 
-1. Stock latest
-2. Tick latest
+1. Tick latest
+2. Stock latest
 3. Futures weekly, in bounded units; outranks idle until complete
 4. Term structure, after the futures pass
 5. Idle round-robin
@@ -157,6 +158,9 @@ caught and treated as lane failures.
 
 - Timed stock and tick lanes run to completion; only idle and futures-weekly
   work is unit-budgeted.
+- Tick latest precedes stock latest in selection and retry order. Both daily
+  lanes are due at 17:15 ET; this is selection order only, so a running stock or
+  tick unit still runs to natural completion.
 - Collectors keep their best-effort internals. The scheduler verifies outcomes
   (SPX bar for stocks, the active futures queue being complete, tick target
   session) and retries. No change to swallowed-error behavior inside the

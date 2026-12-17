@@ -200,7 +200,7 @@ git commit -m "feat: add maintenance state store and shared process lock"
   - `latest_cmes_week_session(now: datetime) -> str | None` returning the last CMES session date of the most recent completed week
   - `retry_ready(state: LaneState, now: datetime) -> bool`
   - `stock_lane_due(state, now) -> bool`
-  - `tick_lane_due(stock_state, tick_state, now) -> bool`
+  - `tick_lane_due(state, now) -> bool`
   - `futures_lane_due(state, now) -> bool`
   - `term_structure_due(futures_state, term_state, now) -> bool`
 
@@ -282,13 +282,12 @@ def test_stock_due_when_last_success_is_older(self):
     now = datetime.datetime(2026, 10, 21, 17, 15, tzinfo=EASTERN)
     self.assertTrue(stock_lane_due(state, now))
 
-def test_tick_waits_for_stock_attempt(self):
+def test_stock_and_tick_are_both_due_at_1715_without_cross_gate(self):
     now = datetime.datetime(2026, 10, 21, 17, 15, tzinfo=EASTERN)
     stock = LaneState(lane='stock_latest')
     tick = LaneState(lane='tick_latest')
-    self.assertFalse(tick_lane_due(stock, tick, now))
-    stock.last_attempt_session = '2026-10-21'
-    self.assertTrue(tick_lane_due(stock, tick, now))
+    self.assertTrue(tick_lane_due(tick, now))
+    self.assertTrue(stock_lane_due(stock, now))
 
 def test_term_structure_waits_for_futures_week(self):
     now = datetime.datetime(2026, 10, 24, 9, 0, tzinfo=EASTERN)
@@ -308,7 +307,7 @@ def test_backoff_blocks_a_due_lane(self):
 
 - [ ] **Step 7: Implement the due predicates**
 
-`stock_lane_due`: latest NYSE session exists, retry is ready, and `last_success_session` is missing or older than the session. `tick_lane_due`: same session, retry ready, tick not already successful for the session, and the stock lane has attempted or succeeded for it (`stock_state.last_attempt_session >= session` or `stock_state.last_success_session >= session`). `futures_lane_due`: latest CMES week session exists, retry ready, and `last_success_session` is older. `term_structure_due`: futures success for the week, term not successful for the week, retry ready.
+`stock_lane_due`: latest NYSE session exists, retry is ready, and `last_success_session` is missing or older than the session. `tick_lane_due`: same latest NYSE session, retry ready, and tick not already successful for the session. The daily lanes do not gate each other; both are due at 17:15 and selection order puts tick first. `futures_lane_due`: latest CMES week session exists, retry ready, and `last_success_session` is older. `term_structure_due`: futures success for the week, term not successful for the week, retry ready.
 
 - [ ] **Step 8: Run the schedule tests**
 
@@ -342,7 +341,7 @@ git commit -m "feat: add maintenance due-time schedule"
 - [ ] **Step 1: Write the failing selection tests**
 
 ```python
-def test_priority_is_stock_then_tick_then_futures_then_term(self):
+def test_priority_is_tick_then_stock_then_futures_then_term(self):
     now = datetime.datetime(2026, 10, 23, 17, 30, tzinfo=EASTERN)
     states = {
         'stock_latest': LaneState(lane='stock_latest'),
@@ -351,20 +350,30 @@ def test_priority_is_stock_then_tick_then_futures_then_term(self):
         'term_structure': LaneState(lane='term_structure'),
     }
     work, _ = select_next_work(states, now)
+    self.assertEqual(work.lane, 'tick_latest')
+
+def test_tick_backoff_skips_to_stock(self):
+    now = datetime.datetime(2026, 10, 23, 17, 30, tzinfo=EASTERN)
+    states = {
+        'stock_latest': LaneState(lane='stock_latest'),
+        'tick_latest': LaneState(lane='tick_latest'),
+        'futures_weekly': LaneState(lane='futures_weekly'),
+    }
+    states['tick_latest'].next_attempt_at = (now + datetime.timedelta(minutes=10)).isoformat()
+    work, _ = select_next_work(states, now)
     self.assertEqual(work.lane, 'stock_latest')
 
 def test_backoff_skips_to_next_due_lane(self):
     now = datetime.datetime(2026, 10, 23, 17, 30, tzinfo=EASTERN)
     states = {
-        'stock_latest': LaneState(
-            lane='stock_latest',
+        'stock_latest': LaneState(lane='stock_latest'),
+        'tick_latest': LaneState(
+            lane='tick_latest',
             last_success_session='2026-10-23',
         ),
-        'tick_latest': LaneState(lane='tick_latest'),
         'futures_weekly': LaneState(lane='futures_weekly'),
     }
-    states['stock_latest'].last_attempt_session = '2026-10-23'
-    states['tick_latest'].next_attempt_at = (now + datetime.timedelta(minutes=10)).isoformat()
+    states['stock_latest'].next_attempt_at = (now + datetime.timedelta(minutes=10)).isoformat()
     work, _ = select_next_work(states, now)
     self.assertEqual(work.lane, 'futures_weekly')
 
@@ -399,7 +408,7 @@ Expected: FAIL because `select_next_work` is missing.
 
 - [ ] **Step 3: Implement selection**
 
-Check timed lanes in order: stock, tick. Then futures weekly, then term structure. Return a `WorkItem` with the session from the corresponding due primitive. If none are ready, iterate `IDLE_LANES` from `idle_cursor`, skip lanes whose retry is not ready, and return the first available with the next cursor. If none, return `(None, idle_cursor)`.
+Check timed lanes in order: tick, stock. Then futures weekly, then term structure. Return a `WorkItem` with the session from the corresponding due primitive. If none are ready, iterate `IDLE_LANES` from `idle_cursor`, skip lanes whose retry is not ready, and return the first available with the next cursor. If none, return `(None, idle_cursor)`.
 
 Set `requires_shared_ibkr=True` for `stock_latest`, `futures_weekly`, `stock_prehistory`, and `futures_backfill`; `False` for tick lanes and `term_structure`.
 
@@ -868,21 +877,21 @@ git commit -m "feat: add futures and term structure maintenance jobs"
 
 ```python
 # test_maintainAll.py
-def test_step_runs_stock_first_and_records_success(self):
+def test_step_runs_tick_first_and_records_success(self):
     store, jobs = self.make_store_and_jobs()
     scheduler = Scheduler(store, jobs, connections=self.connections, clock=lambda: NOW)
     work = scheduler.step(NOW)
-    self.assertEqual(work.lane, 'stock_latest')
-    self.assertEqual(store.get('stock_latest').last_success_session, '2026-10-21')
-    self.assertEqual(jobs['stock_latest'].call_count, 1)
+    self.assertEqual(work.lane, 'tick_latest')
+    self.assertEqual(store.get('tick_latest').last_success_session, '2026-10-21')
+    self.assertEqual(jobs['tick_latest'].call_count, 1)
 
 def test_system_exit_from_a_job_is_contained_as_retry(self):
     store, jobs = self.make_store_and_jobs()
-    jobs['stock_latest'] = Mock(side_effect=SystemExit(1))
+    jobs['tick_latest'] = Mock(side_effect=SystemExit(1))
     scheduler = Scheduler(store, jobs, connections=self.connections, clock=lambda: NOW)
     work = scheduler.step(NOW)
-    self.assertEqual(work.lane, 'stock_latest')
-    state = store.get('stock_latest')
+    self.assertEqual(work.lane, 'tick_latest')
+    state = store.get('tick_latest')
     self.assertEqual(state.attempt_count, 1)
     self.assertIsNotNone(state.next_attempt_at)
 
@@ -891,7 +900,7 @@ def test_connection_failure_does_not_advance_success(self):
     self.connections.get.side_effect = ConnectionError('TWS down')
     scheduler = Scheduler(store, jobs, connections=self.connections, clock=lambda: NOW)
     scheduler.step(NOW)
-    state = store.get('stock_latest')
+    state = store.get('tick_latest')
     self.assertIsNone(state.last_success_session)
     self.assertIsNotNone(state.next_attempt_at)
 
@@ -1003,7 +1012,7 @@ Add a "Single maintenance process" section with:
 ..\venv\Scripts\python.exe maintainAll.py --once stock_latest
 ```
 
-State that the process must be the only IBKR historical collector running, that it runs stock/index and tick daily after the close, futures weekly after the last session of the week, and backfill in idle time. Document `config.dbname_scheduler_state` as optional with the `X:/data/ibkr/maintenance_state.db` fallback. Mention that starting at logon through Task Scheduler is optional.
+State that the process must be the only IBKR historical collector running, that it runs tick then stock/index daily after the close, futures weekly after the last session of the week, and backfill in idle time. Document `config.dbname_scheduler_state` as optional with the `X:/data/ibkr/maintenance_state.db` fallback. Mention that starting at logon through Task Scheduler is optional.
 
 - [ ] **Step 2: Update `docs/architecture.md`**
 
