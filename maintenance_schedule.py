@@ -13,7 +13,7 @@ _DUE_TIME = datetime.time(17, 15)
 _FUTURES_DUE_TIME = datetime.time(17, 30)
 _LOOKBACK_DAYS = 21
 BACKOFF_MINUTES = (5, 10, 20, 40, 60)
-IDLE_LANES = ('stock_prehistory', 'futures_backfill')
+IDLE_LANES = ('stock_prehistory', 'futures_backfill', 'tick_backfill')
 
 
 @dataclasses.dataclass(frozen=True)

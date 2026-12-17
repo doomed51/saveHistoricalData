@@ -419,18 +419,14 @@ class TestSelection(unittest.TestCase):
         self.assertEqual(work.lane, 'futures_backfill')
         self.assertEqual(work.kind, 'idle')
         self.assertTrue(work.requires_shared_ibkr)
-        self.assertEqual(cursor, 0)
+        self.assertEqual(cursor, 2)
 
     def test_idle_returns_none_when_all_idle_lanes_are_blocked(self):
         now = datetime.datetime(2026, 10, 21, 12, 0, tzinfo=EASTERN)
         states = self._completed_states()
         retry_at = (now + datetime.timedelta(minutes=5)).isoformat()
-        states['stock_prehistory'] = LaneState(
-            lane='stock_prehistory', next_attempt_at=retry_at
-        )
-        states['futures_backfill'] = LaneState(
-            lane='futures_backfill', next_attempt_at=retry_at
-        )
+        for lane in ('stock_prehistory', 'futures_backfill', 'tick_backfill'):
+            states[lane] = LaneState(lane=lane, next_attempt_at=retry_at)
 
         work, cursor = select_next_work(states, now)
 
@@ -441,19 +437,19 @@ class TestSelection(unittest.TestCase):
         now = datetime.datetime(2026, 10, 21, 12, 0, tzinfo=EASTERN)
         states = self._completed_states()
 
-        lanes = []
+        selected = []
         cursor = 0
         for _ in range(4):
             work, cursor = select_next_work(states, now, idle_cursor=cursor)
-            lanes.append(work.lane)
+            selected.append((work.lane, work.kind, work.requires_shared_ibkr))
 
         self.assertEqual(
-            lanes,
+            selected,
             [
-                'stock_prehistory',
-                'futures_backfill',
-                'stock_prehistory',
-                'futures_backfill',
+                ('stock_prehistory', 'idle', True),
+                ('futures_backfill', 'idle', True),
+                ('tick_backfill', 'idle', False),
+                ('stock_prehistory', 'idle', True),
             ],
         )
 

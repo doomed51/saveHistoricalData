@@ -23,6 +23,7 @@ from maintenance_runners import (
     run_stock_latest,
     run_stock_prehistory_unit,
     run_term_structure,
+    run_tick_backfill_unit,
     run_tick_latest,
 )
 from maintenance_schedule import (
@@ -146,6 +147,11 @@ def default_runners(clock=eastern_now):
         ),
         'futures_backfill': lambda work, ibkr, should_yield: (
             run_futures_backfill_unit(ibkr, should_yield)
+        ),
+        'tick_backfill': lambda work, ibkr, should_yield: (
+            run_tick_backfill_unit(
+                UNIT_BUDGET_MINUTES, clock(), should_yield=should_yield
+            )
         ),
     }
 

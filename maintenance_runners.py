@@ -2,6 +2,8 @@
 
 import dataclasses
 
+from dateutil.relativedelta import relativedelta
+
 import config
 import getHistoricalData as historical
 import interface_localDB as db
@@ -153,6 +155,44 @@ def run_futures_backfill_unit(ibkr, should_yield):
 def run_term_structure():
     term.update_term_structure_data()
     return LaneResult(lane='term_structure', status='done')
+
+
+def run_tick_backfill_unit(max_runtime_minutes, now, should_yield=None):
+    if now.tzinfo is None:
+        now_et = now.replace(tzinfo=EASTERN).replace(tzinfo=None)
+    else:
+        now_et = now.astimezone(EASTERN).replace(tzinfo=None)
+    end_date = latest_nyse_session(now)
+    if end_date is None:
+        return LaneResult(
+            lane='tick_backfill',
+            status='retry',
+            error='no completed NYSE session',
+        )
+    start_date = (
+        now_et.date() - relativedelta(years=config.tick_backfill_years)
+    ).isoformat()
+    tick.configure_logging(now_et=now_et)
+    with tick._write_resources(config.dbname_ticks) as (tick_ib, conn, contract):
+        summary = tick.run_backfill(
+            tick_ib,
+            conn,
+            contract,
+            start_date,
+            end_date,
+            max_runtime_minutes=max_runtime_minutes,
+            should_yield=should_yield,
+        )
+    return LaneResult(
+        lane='tick_backfill',
+        status='progress' if summary['processed'] > 0 else 'done',
+        detail={
+            'start_date': start_date,
+            'end_date': end_date,
+            'processed': summary['processed'],
+            'stopped_early': summary.get('stopped_early', False),
+        },
+    )
 
 
 def run_tick_latest(now, session=None, should_yield=None):

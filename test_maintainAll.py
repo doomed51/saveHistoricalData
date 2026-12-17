@@ -39,7 +39,7 @@ class TestScheduler(unittest.TestCase):
         return maintainAll.Scheduler(self.store, self.runners, **kwargs)
 
     def _park_idle_lanes(self, now):
-        for lane in ('stock_prehistory', 'futures_backfill'):
+        for lane in ('stock_prehistory', 'futures_backfill', 'tick_backfill'):
             self.store.record_failure(
                 lane, now, 'parked', now + datetime.timedelta(days=1)
             )
@@ -606,7 +606,7 @@ class TestScheduler(unittest.TestCase):
 
         self.assertEqual(seen, [True])
 
-    def test_idle_rotation_runs_stock_prehistory_then_futures_backfill(self):
+    def test_idle_rotation_runs_all_backfill_lanes_and_wraps(self):
         off_hours = datetime.datetime(2026, 10, 21, 12, 0, tzinfo=EASTERN)
         self._complete_timed_lanes(
             off_hours, '2026-10-20', '2026-10-20', '2026-10-16'
@@ -627,28 +627,42 @@ class TestScheduler(unittest.TestCase):
             {
                 'stock_prehistory': runner_for('stock_prehistory'),
                 'futures_backfill': runner_for('futures_backfill'),
+                'tick_backfill': runner_for('tick_backfill'),
             },
             connections=connections,
             clock=lambda: off_hours,
             log_dir=self.log_dir,
         )
 
-        first = scheduler.step(off_hours)
-        second = scheduler.step(off_hours)
+        works = [scheduler.step(off_hours) for _ in range(4)]
 
         self.assertEqual(
-            [first.lane, second.lane],
-            ['stock_prehistory', 'futures_backfill'],
+            [work.lane for work in works],
+            [
+                'stock_prehistory',
+                'futures_backfill',
+                'tick_backfill',
+                'stock_prehistory',
+            ],
         )
         self.assertEqual(
             calls,
-            [('stock_prehistory', True), ('futures_backfill', True)],
+            [
+                ('stock_prehistory', True),
+                ('futures_backfill', True),
+                ('tick_backfill', False),
+                ('stock_prehistory', True),
+            ],
         )
+        self.assertEqual(connections.get.call_count, 3)
         self.assertEqual(
             self.store.get('tick_latest').last_success_session, '2026-10-20'
         )
         self.assertIsNone(
             self.store.get('futures_backfill').last_success_session
+        )
+        self.assertIsNone(
+            self.store.get('tick_backfill').last_success_session
         )
 
     def test_idle_failure_retries_with_backoff(self):
@@ -656,10 +670,11 @@ class TestScheduler(unittest.TestCase):
         self._complete_timed_lanes(
             off_hours, '2026-10-20', '2026-10-20', '2026-10-16'
         )
-        self.store.record_failure(
-            'futures_backfill', off_hours, 'parked',
-            off_hours + datetime.timedelta(days=1),
-        )
+        for lane in ('futures_backfill', 'tick_backfill'):
+            self.store.record_failure(
+                lane, off_hours, 'parked',
+                off_hours + datetime.timedelta(days=1),
+            )
         runner = Mock(side_effect=ConnectionError('idle failed'))
         connections = MagicMock()
         connections.get.return_value = MagicMock()

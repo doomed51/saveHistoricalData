@@ -509,6 +509,75 @@ class TestFuturesWeeklyAndTermStructure(unittest.TestCase):
         self.assertIs(unit.call_args.kwargs['active_only'], False)
         complete.assert_not_called()
 
+    def test_tick_backfill_passes_runtime_budget_and_range(self):
+        with patch.object(
+            runners.tick, 'configure_logging'
+        ) as configure, patch.object(
+            runners.tick, '_write_resources'
+        ) as resources, patch.object(
+            runners.tick, 'run_backfill', return_value={'processed': 2}
+        ) as backfill, patch.object(
+            runners, 'latest_nyse_session', return_value='2026-10-21'
+        ):
+            resource = MagicMock()
+            resource.__enter__.return_value = (
+                MagicMock(), MagicMock(), MagicMock()
+            )
+            resource.__exit__.return_value = False
+            resources.return_value = resource
+
+            result = runners.run_tick_backfill_unit(15.0, NOW)
+
+        self.assertEqual(result.lane, 'tick_backfill')
+        self.assertEqual(result.status, 'progress')
+        resources.assert_called_once_with(config.dbname_ticks)
+        configure.assert_called_once_with(
+            now_et=datetime.datetime(2026, 10, 21, 17, 15)
+        )
+        self.assertEqual(backfill.call_args.args[3], '2023-10-21')
+        self.assertEqual(backfill.call_args.args[4], '2026-10-21')
+        self.assertEqual(backfill.call_args.kwargs['max_runtime_minutes'], 15.0)
+        self.assertIsNone(backfill.call_args.kwargs['should_yield'])
+
+    def test_tick_backfill_reports_done_when_no_sessions_processed(self):
+        resource = MagicMock()
+        resource.__enter__.return_value = (MagicMock(), MagicMock(), MagicMock())
+        resource.__exit__.return_value = False
+        with patch.object(runners.tick, 'configure_logging'), \
+             patch.object(
+                 runners.tick, '_write_resources', return_value=resource
+             ), \
+             patch.object(
+                 runners.tick, 'run_backfill', return_value={'processed': 0}
+             ), \
+             patch.object(
+                 runners, 'latest_nyse_session', return_value='2026-10-21'
+             ):
+            result = runners.run_tick_backfill_unit(15.0, NOW)
+
+        self.assertEqual(result.status, 'done')
+
+    def test_tick_backfill_forwards_yield_callback(self):
+        should_yield = lambda: False
+        resource = MagicMock()
+        resource.__enter__.return_value = (MagicMock(), MagicMock(), MagicMock())
+        resource.__exit__.return_value = False
+        with patch.object(runners.tick, 'configure_logging'), \
+             patch.object(
+                 runners.tick, '_write_resources', return_value=resource
+             ), \
+             patch.object(
+                 runners.tick, 'run_backfill', return_value={'processed': 1}
+             ) as backfill, \
+             patch.object(
+                 runners, 'latest_nyse_session', return_value='2026-10-21'
+             ):
+            runners.run_tick_backfill_unit(
+                15.0, NOW, should_yield=should_yield
+            )
+
+        self.assertIs(backfill.call_args.kwargs['should_yield'], should_yield)
+
     def test_term_structure_calls_the_builder(self):
         with patch.object(
             runners.term, 'update_term_structure_data'
