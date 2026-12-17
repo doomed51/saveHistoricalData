@@ -160,6 +160,10 @@ tests/
 !/test_process_lock.py
 !/test_interface_ibkr.py
 !/test_maintenance_futures_v2.py
+!/test_maintenance_state.py
+!/test_maintenance_schedule.py
+!/test_maintenance_jobs.py
+!/test_maintainAll.py
 
 # isolated worktrees
 .worktrees/

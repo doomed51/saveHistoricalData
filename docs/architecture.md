@@ -1,6 +1,6 @@
 # System architecture
 
-This repository is a collection of Python scripts that download historical equities, indexes, and futures prices from IBKR through `ib_insync`, store them in SQLite, derive futures term structures, and collect SPX index ticks into a separate SQLite database. The scripts share configuration and interface modules; they have separate entry points rather than one application process.
+This repository is a collection of Python scripts that download historical equities, indexes, and futures prices from IBKR through `ib_insync`, store them in SQLite, derive futures term structures, and collect SPX index ticks into a separate SQLite database. The scripts share configuration and interface modules; manual entry points remain available, and a resident maintenance scheduler (`maintainAll.py`) coordinates scheduled lane work in one process.
 
 ## Components
 
@@ -12,7 +12,10 @@ flowchart LR
     C --> F
     C --> T["Term structure<br/>maintainTermStructure.py"]
     C --> X["SPX tick maintenance<br/>maintainSPXTicks.py"]
-    X --> P["Shared single-instance lock<br/>process_lock.py"]
+    MA["Resident maintenance scheduler<br/>maintainAll.py"] --> X
+    MA --> MS[("Scheduler state SQLite<br/>maintenance_state.db")]
+    MA --> P["Shared single-instance lock<br/>process_lock.py"]
+    X --> P
 
     E --> I["interface_ibkr.py"]
     F --> I
@@ -48,6 +51,10 @@ flowchart LR
 - **SPX index ticks:** [`maintainSPXTicks.py`](../maintainSPXTicks.py) collects event-driven SPX ticks from IBKR historical tick requests into its own SQLite file. It does not write the equities or futures databases, and the bar collectors do not discover or alter tick tables. See [SPX tick history](#spx-tick-history).
 
 Split data is stored in the equities database in `00-split_events` (dates, ratios, source, observation times, and omission flags), `00-split_sync` (per-symbol attempts and successful checks), and `00-split_provider_state` (Yahoo cooldown). Successful full responses update ratios and flag prior events omitted by Yahoo without deleting them. Empty responses record a successful check. Yahoo errors leave events intact. The `00-` prefix excludes these tables from price-table discovery. Split sync does not read, audit, adjust, or replace OHLCV rows; the existing IBKR `TRADES` request and price write flow are unchanged.
+
+### Maintenance scheduler
+
+[`maintainAll.py`](../maintainAll.py) is a resident process that stores per-lane success, retry, and error state in a scheduler SQLite database and runs due lanes sequentially. It takes a single-instance lock beside the state database; `--status` reads state without taking that lock or connecting to IBKR. It currently schedules tick latest on completed NYSE sessions (17:00 ET due, first attempt 17:15 ET), retries failures after 5, 10, 20, 40, then 60 minutes without advancing success, and logs to `logs/maintain_all.log` plus a per-lane dated log. [`maintenance_schedule.py`](../maintenance_schedule.py) holds the pure due-time and selection logic, [`maintenance_state.py`](../maintenance_state.py) owns lane state, and [`maintenance_jobs.py`](../maintenance_jobs.py) wraps collector calls. The manual entry points remain runnable.
 
 ### SPX tick history
 

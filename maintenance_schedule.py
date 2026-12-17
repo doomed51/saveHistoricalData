@@ -1,0 +1,95 @@
+"""Pure due-time and selection logic for the maintenance scheduler."""
+
+import dataclasses
+import datetime
+from zoneinfo import ZoneInfo
+
+import pandas_market_calendars
+
+EASTERN = ZoneInfo('America/New_York')
+_NYSE = pandas_market_calendars.get_calendar('NYSE')
+_DUE_TIME = datetime.time(17, 15)
+_LOOKBACK_DAYS = 21
+BACKOFF_MINUTES = (5, 10, 20, 40, 60)
+IDLE_LANES = ()
+
+
+@dataclasses.dataclass(frozen=True)
+class WorkItem:
+    lane: str
+    kind: str
+    session: str | None
+    requires_shared_ibkr: bool
+
+
+def _as_eastern(now):
+    if now.tzinfo is None:
+        return now.replace(tzinfo=EASTERN)
+    return now.astimezone(EASTERN)
+
+
+def latest_nyse_session(now):
+    now = _as_eastern(now)
+    start = (now.date() - datetime.timedelta(days=_LOOKBACK_DAYS)).isoformat()
+    end = (now.date() + datetime.timedelta(days=1)).isoformat()
+    sessions = _NYSE.valid_days(start_date=start, end_date=end)
+    latest = None
+    for session in sessions:
+        session_date = session.date()
+        due = datetime.datetime.combine(
+            session_date, _DUE_TIME, tzinfo=EASTERN
+        )
+        if due <= now:
+            latest = session_date.isoformat()
+    return latest
+
+
+def retry_ready(state, now):
+    if not state.next_attempt_at:
+        return True
+    try:
+        retry_at = datetime.datetime.fromisoformat(state.next_attempt_at)
+    except (TypeError, ValueError):
+        return True
+    retry_at = _as_eastern(retry_at)
+    now = _as_eastern(now)
+    return now >= retry_at
+
+
+def retry_delay(attempt_count):
+    index = max(0, int(attempt_count or 0))
+    index = min(index, len(BACKOFF_MINUTES) - 1)
+    return datetime.timedelta(minutes=BACKOFF_MINUTES[index])
+
+
+def tick_lane_due(state, now):
+    session = latest_nyse_session(now)
+    if session is None:
+        return False
+    if not retry_ready(state, now):
+        return False
+    return (
+        state.last_success_session is None
+        or state.last_success_session < session
+    )
+
+
+def select_next_work(states, now, idle_cursor=0):
+    tick_state = states.get('tick_latest')
+    if tick_state is None:
+        from maintenance_state import LaneState
+
+        tick_state = LaneState(lane='tick_latest')
+    if tick_lane_due(tick_state, now):
+        session = latest_nyse_session(now)
+        if session is not None:
+            return (
+                WorkItem(
+                    lane='tick_latest',
+                    kind='timed',
+                    session=session,
+                    requires_shared_ibkr=False,
+                ),
+                idle_cursor,
+            )
+    return None, idle_cursor
