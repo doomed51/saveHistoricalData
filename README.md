@@ -50,6 +50,8 @@ Single maintenance process:
 
 Lane state is persisted in a scheduler SQLite database; set `config.dbname_scheduler_state` in `config.py` to override the default `X:/data/ibkr/maintenance_state.db`, or pass `--state-db PATH`. `--status` is read-only and takes neither the process lock nor an IBKR connection. Existing scripts remain runnable for manual one-off work. Starting the scheduler at logon through Windows Task Scheduler is optional, not part of the process itself.
 
+Logging: maintenance runs write one JSON object per line (NDJSON) to stderr and to a rotating log file. `maintainAll.py` writes scheduler events and tick Lane runner events to `logs/maintain_all.log`; the standalone `maintainSPXTicks.py` CLI writes to `logs/spx_ticks.log`. Both files rotate at midnight and keep 30 backups. Each record has `ts` (ISO 8601 with UTC offset and millisecond precision), `level` (`INFO`, `WARN`, or `ERROR`), `event` (dot-namespaced stable name), `message`, and flat snake_case context fields. Failures carry `error_type` and `error`; `traceback` appears only on an unexpected boundary failure, while handled abnormal conditions (retries, unavailable data, cleanup disconnect failures) are `WARN` records without a traceback. Scheduler runs also capture per-Lane stdout into dated `logs/<lane>_YYYYMMDD.log` files for print-based Lanes during this iteration.
+
 Futures configuration notes:
 - `config.exchange_mapping` is the source of truth for futures exchange resolution.
 - `config.futures_symbol_metadata` stores per-symbol futures settings used by downstream jobs.
@@ -69,11 +71,11 @@ SPX tick history:
 ..\venv\Scripts\python.exe maintainSPXTicks.py --status
 ```
 
-- `--backfill` is the initial multi-day job and resumes where a stopped run left off. `--max-runtime-minutes` stops it before the next session once the budget is exhausted.
+- `--backfill` is the initial multi-day command and resumes where a stopped run left off. `--max-runtime-minutes` stops it before the next session once the budget is exhausted.
 - `--daily` uses its own 7-day processing window (it discovers 14 days); `--max-runtime-minutes` applies to backfill only.
 - `--audit` is read-only and exits 1 on errors; warnings exit 0 unless `--strict`. `--repair` audits, cleans invalid or out-of-window rows in the selected range, and re-fetches the affected sessions.
 - Run `--backfill`, `--daily`, or `--repair` only while the bar and futures collectors are idle. IBKR's historical-data pacing budget is account-wide, so a concurrent run can cause pacing errors for both. The `<db-path>.lock` file prevents two tick writers but does not coordinate with other scripts.
-- Logs go to `logs/spx_ticks_YYYYMMDD.log` in Eastern time.
+- Logs are NDJSON records on stderr and in `logs/spx_ticks.log` (midnight rotation, 30 backups), using the record format described under the maintenance process. New runs no longer create dated `spx_ticks_YYYYMMDD.log` files; existing dated tick log files are left on disk.
 - Read access from Python:
 
 ```python
