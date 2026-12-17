@@ -157,6 +157,9 @@ tests/
 !/test_spx_tick_*.py
 !/test_yfinance_splits.py
 !/test_stock_split_sync.py
+!/test_table_identity.py
+!/test_futures_table_identity.py
+!/test_db_utils.py
 !/test_process_lock.py
 !/test_interface_ibkr.py
 !/test_maintenance_futures_v2.py

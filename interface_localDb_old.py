@@ -6,10 +6,10 @@ and DataFrame formats for callers that still import it.
 
 import config
 import interface_localDB as _current
+from table_identity import futures_table, price_history_table
 
 
 dbname_stocks = config.dbname_stock
-index_list = config._index
 sqlite_connection = _current.sqlite_connection
 _addspace = _current._addspace
 _removeSpaces = _current._removeSpaces
@@ -26,7 +26,9 @@ def construct_record_metadata(conn, table_names):
 
 
 def _constructTableName(symbol, interval, lastTradeDate=''):
-    return _current.construct_legacy_table_name(symbol, interval, lastTradeDate)
+    if lastTradeDate:
+        return futures_table(symbol, lastTradeDate, interval)
+    return price_history_table(symbol, interval)
 
 
 def _removeDuplicates(conn, tablename):

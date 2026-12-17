@@ -18,6 +18,7 @@ import pandas as pd
 import pandas_market_calendars as market_calendars
 
 import config
+from table_identity import tick_table
 
 SESSION_TABLE = '00-tick_sessions'
 _EASTERN = ZoneInfo('America/New_York')
@@ -52,11 +53,6 @@ _SESSION_INSERT_SQL = (
     ' last_error=excluded.last_error,'
     ' fetched_at=excluded.fetched_at'
 )
-
-
-def tick_table(symbol):
-    """Return the tick table name for a symbol."""
-    return '%s_index_ticks' % symbol
 
 
 def _quote_identifier(name):

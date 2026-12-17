@@ -10,6 +10,7 @@ import datetime as dt
 import pandas as pd
 import interface_localDB as db 
 import checkDataIntegrity as cdi
+from table_identity import futures_table
 from rich import print
 from sys import argv
 from dateutil.relativedelta import relativedelta
@@ -216,7 +217,7 @@ def get_term_structure_v2(symbol, interval, expiry_table):
 
     # create dict of pxhistories
     with db.sqlite_connection(dbpath_futures) as conn_futures:
-        pxHistory_dict = {expiry: db.getTable(conn_futures, '%s_%s_%s'%(symbol, expiry, interval), is_pxhistory=True) for expiry in unique_expiries}
+        pxHistory_dict = {expiry: db.getTable(conn_futures, futures_table(symbol, expiry, interval), is_pxhistory=True) for expiry in unique_expiries}
         # make sure date is set as index for each pxHistory
         for key in pxHistory_dict.keys():
             pxHistory_dict[key]['date_only'] = pxHistory_dict[key]['date'].dt.date

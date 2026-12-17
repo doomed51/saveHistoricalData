@@ -20,6 +20,7 @@ from rich import print
 import config
 import interface_ibkr as ibkr
 import interface_localDB as db
+from table_identity import futures_table
 
 from maintainHistoricalData_futures import (
     _getWatchlist,
@@ -149,7 +150,7 @@ def _safe_get_table_bounds(conn, tablename):
 
 
 def _upsert_progress_row(conn, symbol, expiry, interval, status, earliest_timestamp=None, last_fetched_end_date=None):
-    tablename = '%s_%s_%s' % (symbol, expiry, interval.replace(' ', ''))
+    tablename = futures_table(symbol, str(expiry), interval)
     now_ts = pd.Timestamp.now().floor('s')
     target_end_date = _get_target_end_date(expiry)
 
@@ -186,6 +187,51 @@ def _initialize_progress_tracker(conn, ib, should_yield=None):
     )
     existing_tracker = db.get_progress_tracker(conn, PROGRESS_TABLE)
 
+
+    for interval in TRACKED_INTERVALS:
+        for row in contracts.itertuples(index=False):
+            symbol = row.symbol
+            expiry = str(row.expiry)
+            tablename = futures_table(symbol, expiry, interval)
+
+
+
+            if not existing_tracker.empty and tablename in existing_tracker['tablename'].values:
+                continue
+
+            _, max_date = _safe_get_table_bounds(conn, tablename)
+            target_end_date = _get_target_end_date(expiry)
+
+            if max_date is None or pd.isna(max_date):
+                _upsert_progress_row(
+                    conn,
+                    symbol=symbol,
+                    expiry=expiry,
+                    interval=interval,
+                    status='not_started',
+                    earliest_timestamp=None,
+                    last_fetched_end_date=None,
+                )
+            elif max_date >= target_end_date:
+                _upsert_progress_row(
+                    conn,
+                    symbol=symbol,
+                    expiry=expiry,
+                    interval=interval,
+                    status='gap_fill_in_progress',
+                    earliest_timestamp=None,
+                    last_fetched_end_date=max_date,
+                )
+            else:
+                _upsert_progress_row(
+                    conn,
+                    symbol=symbol,
+                    expiry=expiry,
+                    interval=interval,
+                    status='forward_fetch_in_progress',
+                    earliest_timestamp=None,
+                    last_fetched_end_date=max_date,
+                )
     if not contracts.empty:
         for interval in TRACKED_INTERVALS:
             for row in contracts.itertuples(index=False):

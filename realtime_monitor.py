@@ -26,7 +26,6 @@ _tickerFilepath = config.watchlist_main ## List of symbols to keep track of
 _dbName_index = config.dbname_stock ## Default DB names 
 
 intervals_index = config.intervals
-_indexList = config._index
 
 ibkrThrottleTime = 10 # minimum seconds to wait between api requests to ibkr
 

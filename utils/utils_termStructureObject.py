@@ -3,6 +3,7 @@ import seaborn as sns
 import sqlite3
 import config
 import utils
+from table_identity import price_history_table
 
 class TermStructure:
     def __init__(self, symbol, interval, symbol_underlying):
@@ -28,13 +29,9 @@ class TermStructure:
         return ts_raw.sort_index(axis=0)
 
     def get_underlying_pxhistory(self):
-        # set type 
-        if self.symbol_underlying in config._indexList:
-            type = 'index'
-        else:
-            type = 'stock'
+        tablename = price_history_table(self.symbol_underlying, self.interval)
         with sqlite3.connect(config.dbname_stock) as conn:
-            underlying_pxhistory = pd.read_sql(f'SELECT * FROM {self.symbol_underlying}_{type}_{self.interval}', conn)
+            underlying_pxhistory = pd.read_sql(f'SELECT * FROM {tablename}', conn)
         underlying_pxhistory['date'] = pd.to_datetime(underlying_pxhistory['date'])
         underlying_pxhistory.set_index('date', inplace=True)
         return underlying_pxhistory.sort_index(axis=0)
