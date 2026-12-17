@@ -18,9 +18,11 @@ class TestAfterHoursUpdate(unittest.TestCase):
         for now, update_expected in ((before_close, False), (after_close, True)):
             with self.subTest(now=now), \
                     patch.object(historical, '_eastern_now', return_value=now), \
+                    patch.object(historical, '_maybe_sync_splits') as sync, \
                     patch.object(historical, 'updateRecords') as update, \
                     patch.object(historical, 'bulkUpdate') as bulk:
                 historical.main([])
+            sync.assert_called_once()
             self.assertEqual(update.called, update_expected)
             bulk.assert_called_once_with(last_current_update=now.date() if update_expected else None)
 
@@ -67,9 +69,9 @@ class TestAfterHoursUpdate(unittest.TestCase):
         with patch.object(historical.db, 'sqlite_connection', return_value=connection), \
                 patch.object(historical.db, 'getLookup_symbolRecords', return_value=lookup), \
                 patch.object(historical.db, 'getExhaustedPrehistoryRows', return_value=set()), \
-                patch.object(historical.db, 'saveHistoryToDB') as save, \
+                patch.object(historical.db, 'saveHistoryToDB_legacy') as save, \
                 patch.object(historical.db, '_getFirstRecordDate', return_value='2020-01-05'), \
-                patch.object(historical.db, '_updateLookup_symbolRecords'), \
+                patch.object(historical.db, 'refresh_lookup_from_history'), \
                 patch.object(historical.db, 'recordPrehistoryAttempt') as record_attempt, \
                 patch.object(historical.ib, 'getEarliestTimeStamp', return_value=pd.Timestamp('2019-01-01')), \
                 patch.object(historical, 'get_contract', return_value=object()), \
