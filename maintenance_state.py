@@ -7,7 +7,12 @@ import os
 import sqlite3
 import urllib.parse
 
-LANES = ('tick_latest', 'stock_latest')
+LANES = (
+    'tick_latest',
+    'stock_latest',
+    'futures_weekly',
+    'term_structure',
+)
 
 TABLE_NAME = 'maintenance_state'
 _COLUMNS = (

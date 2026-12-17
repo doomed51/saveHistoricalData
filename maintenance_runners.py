@@ -6,8 +6,17 @@ import config
 import getHistoricalData as historical
 import interface_localDB as db
 import interface_ticks
+import maintainHistoricalData_futures_v2 as futures_v2
 import maintainSPXTicks as tick
+import maintainTermStructure as term
 from maintenance_schedule import EASTERN, latest_nyse_session
+
+_PREPARED_WEEK = None
+
+
+def reset_runner_cache():
+    global _PREPARED_WEEK
+    _PREPARED_WEEK = None
 
 
 @dataclasses.dataclass
@@ -72,6 +81,44 @@ def run_stock_latest(ibkr, session, now=None, should_yield=None):
         status='done',
         detail={'session': session, 'benchmark_date': latest},
     )
+
+
+def run_futures_weekly_unit(ibkr, week_session, should_yield):
+    global _PREPARED_WEEK
+    with db.sqlite_connection(config.dbname_futures) as conn:
+        if _PREPARED_WEEK != week_session:
+            futures_v2.prepare(conn, ibkr)
+            _PREPARED_WEEK = week_session
+        result = futures_v2.run_work_unit(
+            conn, ibkr, active_only=True, should_yield=should_yield
+        )
+        if result['did_work']:
+            return LaneResult(
+                lane='futures_weekly',
+                status='progress',
+                detail={
+                    'week_session': week_session,
+                    'tablename': result.get('tablename'),
+                    'phase': result.get('phase'),
+                    'interrupted': result.get('interrupted', False),
+                },
+            )
+        if futures_v2.is_complete(conn, active_only=True):
+            return LaneResult(
+                lane='futures_weekly',
+                status='done',
+                detail={'week_session': week_session},
+            )
+    return LaneResult(
+        lane='futures_weekly',
+        status='progress',
+        detail={'week_session': week_session},
+    )
+
+
+def run_term_structure():
+    term.update_term_structure_data()
+    return LaneResult(lane='term_structure', status='done')
 
 
 def run_tick_latest(now, session=None, should_yield=None):

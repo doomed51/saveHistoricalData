@@ -104,6 +104,8 @@ class TestScheduler(unittest.TestCase):
             return_value=LaneResult('tick_latest', 'retry', error='partial')
         )
         self.store.record_success('stock_latest', NOW, session='2026-10-21')
+        self.store.record_success('futures_weekly', NOW, session='2026-10-16')
+        self.store.record_success('term_structure', NOW, session='2026-10-16')
         current = {'now': NOW}
         scheduler = maintainAll.Scheduler(
             self.store,
@@ -290,6 +292,8 @@ class TestScheduler(unittest.TestCase):
 
     def test_stock_retry_invalidates_shared_connection_and_blocks(self):
         self.store.record_success('tick_latest', NOW, session='2026-10-21')
+        self.store.record_success('futures_weekly', NOW, session='2026-10-16')
+        self.store.record_success('term_structure', NOW, session='2026-10-16')
         self.runners['stock_latest'] = Mock(
             return_value=LaneResult(
                 'stock_latest', 'retry', error='SPX daily bar missing'
@@ -332,6 +336,149 @@ class TestScheduler(unittest.TestCase):
 
         connections.get.assert_not_called()
         connections.invalidate.assert_not_called()
+
+    def test_futures_weekly_unit_budget_and_shared_connection(self):
+        self.store.record_success(
+            'tick_latest', NOW_FRIDAY, session='2026-10-23'
+        )
+        self.store.record_success(
+            'stock_latest', NOW_FRIDAY, session='2026-10-23'
+        )
+        connections = MagicMock()
+        shared = MagicMock()
+        connections.get.return_value = shared
+        clock = {'now': NOW_FRIDAY}
+        seen = []
+
+        def weekly_runner(work, ibkr, should_yield):
+            seen.append(work.session)
+            clock['now'] = NOW_FRIDAY + datetime.timedelta(minutes=16)
+            seen.append(should_yield())
+            return LaneResult('futures_weekly', 'progress')
+
+        scheduler = maintainAll.Scheduler(
+            self.store,
+            {'futures_weekly': weekly_runner},
+            connections=connections,
+            clock=lambda: clock['now'],
+            log_dir=self.log_dir,
+        )
+
+        work = scheduler.step(clock['now'])
+
+        self.assertEqual(work.lane, 'futures_weekly')
+        self.assertEqual(work.kind, 'weekly')
+        self.assertEqual(work.session, '2026-10-23')
+        self.assertEqual(seen, ['2026-10-23', True])
+        connections.get.assert_called_once()
+        self.assertIsNone(
+            self.store.get('futures_weekly').last_success_session
+        )
+
+    def test_futures_weekly_yields_when_tick_latest_becomes_due(self):
+        self.store.record_success(
+            'tick_latest', NOW_FRIDAY, session='2026-10-23'
+        )
+        self.store.record_success(
+            'stock_latest', NOW_FRIDAY, session='2026-10-23'
+        )
+        clock = {'now': NOW_FRIDAY}
+        seen = []
+
+        def weekly_runner(work, ibkr, should_yield):
+            clock['now'] = datetime.datetime(
+                2026, 10, 26, 17, 15, tzinfo=EASTERN
+            )
+            seen.append(should_yield())
+            return LaneResult('futures_weekly', 'progress')
+
+        connections = MagicMock()
+        connections.get.return_value = MagicMock()
+        scheduler = maintainAll.Scheduler(
+            self.store,
+            {'futures_weekly': weekly_runner},
+            connections=connections,
+            clock=lambda: clock['now'],
+            log_dir=self.log_dir,
+        )
+
+        scheduler.step(clock['now'])
+
+        self.assertEqual(seen, [True])
+
+    def test_futures_weekly_retry_keeps_week_and_invalidates_connection(self):
+        self.store.record_success(
+            'tick_latest', NOW_FRIDAY, session='2026-10-23'
+        )
+        self.store.record_success(
+            'stock_latest', NOW_FRIDAY, session='2026-10-23'
+        )
+        self.store.record_success(
+            'futures_weekly',
+            datetime.datetime(2026, 10, 16, 18, 0, tzinfo=EASTERN),
+            session='2026-10-16',
+        )
+        weekly_runner = Mock(
+            return_value=LaneResult(
+                'futures_weekly', 'retry', error='not complete'
+            )
+        )
+        connections = MagicMock()
+        connections.get.return_value = MagicMock()
+        clock = {'now': NOW_FRIDAY}
+        scheduler = maintainAll.Scheduler(
+            self.store,
+            {'futures_weekly': weekly_runner},
+            connections=connections,
+            clock=lambda: clock['now'],
+            log_dir=self.log_dir,
+        )
+
+        work = scheduler.step(clock['now'])
+
+        self.assertEqual(work.lane, 'futures_weekly')
+        self.assertEqual(work.session, '2026-10-23')
+        state = self.store.get('futures_weekly')
+        self.assertEqual(state.last_success_session, '2026-10-16')
+        self.assertEqual(state.attempt_count, 1)
+        self.assertEqual(
+            datetime.datetime.fromisoformat(state.next_attempt_at),
+            NOW_FRIDAY + datetime.timedelta(minutes=5),
+        )
+        connections.invalidate.assert_called_once()
+        self.assertIsNone(scheduler.step(clock['now']))
+
+    def test_term_structure_runs_after_futures_weekly_success(self):
+        self.store.record_success(
+            'tick_latest', NOW_FRIDAY, session='2026-10-23'
+        )
+        self.store.record_success(
+            'stock_latest', NOW_FRIDAY, session='2026-10-23'
+        )
+        self.store.record_success(
+            'futures_weekly', NOW_FRIDAY, session='2026-10-23'
+        )
+        term_runner = Mock(
+            return_value=LaneResult('term_structure', 'done')
+        )
+        scheduler = maintainAll.Scheduler(
+            self.store,
+            {'term_structure': term_runner},
+            clock=lambda: NOW_FRIDAY,
+            log_dir=self.log_dir,
+        )
+
+        work = scheduler.step(NOW_FRIDAY)
+
+        self.assertEqual(work.lane, 'term_structure')
+        self.assertEqual(work.kind, 'derived')
+        self.assertEqual(work.session, '2026-10-23')
+        self.assertEqual(
+            self.store.get('term_structure').last_success_session,
+            '2026-10-23',
+        )
+        term_runner.assert_called_once()
+        self.assertIsNone(scheduler.step(NOW_FRIDAY))
 
     def test_timed_stock_unit_has_no_unit_deadline(self):
         self.store.record_success('tick_latest', NOW, session='2026-10-21')

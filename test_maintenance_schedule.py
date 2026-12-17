@@ -5,11 +5,14 @@ from zoneinfo import ZoneInfo
 from maintenance_state import LaneState
 from maintenance_schedule import (
     EASTERN,
+    futures_lane_due,
+    latest_cmes_week_session,
     latest_nyse_session,
     retry_delay,
     retry_ready,
     select_next_work,
     stock_lane_due,
+    term_structure_due,
     tick_lane_due,
 )
 
@@ -58,6 +61,52 @@ class TestSessionPrimitives(unittest.TestCase):
         summer = datetime.datetime(2026, 7, 13, 17, 15, tzinfo=EASTERN)
         self.assertEqual(latest_nyse_session(winter), '2026-01-12')
         self.assertEqual(latest_nyse_session(summer), '2026-07-13')
+
+
+class TestFuturesWeek(unittest.TestCase):
+    def test_futures_week_key_is_friday_after_1730(self):
+        self.assertEqual(
+            latest_cmes_week_session(
+                datetime.datetime(2026, 10, 23, 17, 29, tzinfo=EASTERN)
+            ),
+            '2026-10-16',
+        )
+        self.assertEqual(
+            latest_cmes_week_session(
+                datetime.datetime(2026, 10, 23, 17, 30, tzinfo=EASTERN)
+            ),
+            '2026-10-23',
+        )
+
+    def test_futures_week_key_uses_thursday_before_good_friday(self):
+        self.assertEqual(
+            latest_cmes_week_session(
+                datetime.datetime(2026, 4, 3, 17, 30, tzinfo=EASTERN)
+            ),
+            '2026-04-02',
+        )
+
+    def test_futures_week_key_holds_over_the_weekend(self):
+        self.assertEqual(
+            latest_cmes_week_session(
+                datetime.datetime(2026, 10, 24, 10, 0, tzinfo=EASTERN)
+            ),
+            '2026-10-23',
+        )
+
+    def test_futures_week_key_respects_dst_wall_clock(self):
+        self.assertEqual(
+            latest_cmes_week_session(
+                datetime.datetime(2026, 7, 17, 17, 29, tzinfo=EASTERN)
+            ),
+            '2026-07-10',
+        )
+        self.assertEqual(
+            latest_cmes_week_session(
+                datetime.datetime(2026, 7, 17, 17, 30, tzinfo=EASTERN)
+            ),
+            '2026-07-17',
+        )
 
 
 class TestDuePredicates(unittest.TestCase):
@@ -109,6 +158,68 @@ class TestDuePredicates(unittest.TestCase):
             next_attempt_at=(now + datetime.timedelta(minutes=5)).isoformat(),
         )
         self.assertFalse(tick_lane_due(state, now))
+
+    def test_futures_due_when_latest_week_has_no_success(self):
+        now = datetime.datetime(2026, 10, 23, 17, 30, tzinfo=EASTERN)
+        state = LaneState(
+            lane='futures_weekly', last_success_session='2026-10-16'
+        )
+        self.assertTrue(futures_lane_due(state, now))
+
+    def test_futures_not_due_before_1730_or_after_success(self):
+        before = datetime.datetime(2026, 10, 23, 17, 29, tzinfo=EASTERN)
+        state = LaneState(
+            lane='futures_weekly', last_success_session='2026-10-16'
+        )
+        self.assertFalse(futures_lane_due(state, before))
+
+        after = datetime.datetime(2026, 10, 24, 9, 0, tzinfo=EASTERN)
+        state = LaneState(
+            lane='futures_weekly', last_success_session='2026-10-23'
+        )
+        self.assertFalse(futures_lane_due(state, after))
+
+    def test_missed_futures_week_stays_due_until_success(self):
+        now = datetime.datetime(2026, 10, 24, 9, 0, tzinfo=EASTERN)
+        state = LaneState(
+            lane='futures_weekly', last_success_session='2026-10-16'
+        )
+        self.assertTrue(futures_lane_due(state, now))
+
+    def test_futures_backoff_blocks_due_lane(self):
+        now = datetime.datetime(2026, 10, 23, 17, 30, tzinfo=EASTERN)
+        state = LaneState(
+            lane='futures_weekly',
+            next_attempt_at=(now + datetime.timedelta(minutes=5)).isoformat(),
+        )
+        self.assertFalse(futures_lane_due(state, now))
+
+    def test_term_structure_waits_for_futures_week(self):
+        now = datetime.datetime(2026, 10, 24, 9, 0, tzinfo=EASTERN)
+        futures = LaneState(
+            lane='futures_weekly', last_success_session='2026-10-23'
+        )
+        term = LaneState(lane='term_structure')
+        self.assertTrue(term_structure_due(futures, term, now))
+        self.assertFalse(
+            term_structure_due(LaneState(lane='futures_weekly'), term, now)
+        )
+
+    def test_term_structure_not_due_after_success_or_during_backoff(self):
+        now = datetime.datetime(2026, 10, 24, 9, 0, tzinfo=EASTERN)
+        futures = LaneState(
+            lane='futures_weekly', last_success_session='2026-10-23'
+        )
+        succeeded = LaneState(
+            lane='term_structure', last_success_session='2026-10-23'
+        )
+        self.assertFalse(term_structure_due(futures, succeeded, now))
+
+        backed_off = LaneState(
+            lane='term_structure',
+            next_attempt_at=(now + datetime.timedelta(minutes=5)).isoformat(),
+        )
+        self.assertFalse(term_structure_due(futures, backed_off, now))
 
 
 class TestSelection(unittest.TestCase):
@@ -182,7 +293,7 @@ class TestSelection(unittest.TestCase):
         self.assertTrue(tick_lane_due(LaneState(lane='tick_latest'), now))
         self.assertTrue(stock_lane_due(LaneState(lane='stock_latest'), now))
 
-    def test_no_work_when_both_daily_lanes_succeeded(self):
+    def test_no_work_when_all_lanes_succeeded(self):
         now = datetime.datetime(2026, 10, 21, 18, 0, tzinfo=EASTERN)
         states = {
             'tick_latest': LaneState(
@@ -191,11 +302,17 @@ class TestSelection(unittest.TestCase):
             'stock_latest': LaneState(
                 lane='stock_latest', last_success_session='2026-10-21'
             ),
+            'futures_weekly': LaneState(
+                lane='futures_weekly', last_success_session='2026-10-16'
+            ),
+            'term_structure': LaneState(
+                lane='term_structure', last_success_session='2026-10-16'
+            ),
         }
         work, _ = select_next_work(states, now)
         self.assertIsNone(work)
 
-    def test_stock_backoff_skips_to_no_lower_work(self):
+    def test_stock_backoff_skips_to_futures_weekly(self):
         now = datetime.datetime(2026, 10, 21, 17, 15, tzinfo=EASTERN)
         states = {
             'tick_latest': LaneState(
@@ -207,7 +324,57 @@ class TestSelection(unittest.TestCase):
             ),
         }
         work, _ = select_next_work(states, now)
+        self.assertEqual(work.lane, 'futures_weekly')
+        self.assertEqual(work.session, '2026-10-16')
+
+    def test_priority_order_is_tick_stock_futures_term(self):
+        now = datetime.datetime(2026, 10, 23, 17, 30, tzinfo=EASTERN)
+
+        states = {
+            'tick_latest': LaneState(lane='tick_latest'),
+            'stock_latest': LaneState(lane='stock_latest'),
+            'futures_weekly': LaneState(lane='futures_weekly'),
+            'term_structure': LaneState(lane='term_structure'),
+        }
+        work, _ = select_next_work(states, now)
+        self.assertEqual(work.lane, 'tick_latest')
+
+        states['tick_latest'].last_success_session = '2026-10-23'
+        work, _ = select_next_work(states, now)
+        self.assertEqual(work.lane, 'stock_latest')
+
+        states['stock_latest'].last_success_session = '2026-10-23'
+        work, _ = select_next_work(states, now)
+        self.assertEqual(work.lane, 'futures_weekly')
+        self.assertEqual(work.kind, 'weekly')
+        self.assertEqual(work.session, '2026-10-23')
+        self.assertTrue(work.requires_shared_ibkr)
+
+        states['futures_weekly'].last_success_session = '2026-10-23'
+        work, _ = select_next_work(states, now)
+        self.assertEqual(work.lane, 'term_structure')
+        self.assertEqual(work.kind, 'derived')
+        self.assertEqual(work.session, '2026-10-23')
+        self.assertFalse(work.requires_shared_ibkr)
+
+        states['term_structure'].last_success_session = '2026-10-23'
+        work, _ = select_next_work(states, now)
         self.assertIsNone(work)
+
+    def test_term_structure_not_selected_before_futures_success(self):
+        now = datetime.datetime(2026, 10, 24, 9, 0, tzinfo=EASTERN)
+        states = {
+            'tick_latest': LaneState(
+                lane='tick_latest', last_success_session='2026-10-23'
+            ),
+            'stock_latest': LaneState(
+                lane='stock_latest', last_success_session='2026-10-23'
+            ),
+            'futures_weekly': LaneState(lane='futures_weekly'),
+            'term_structure': LaneState(lane='term_structure'),
+        }
+        work, _ = select_next_work(states, now)
+        self.assertEqual(work.lane, 'futures_weekly')
 
     def test_missing_state_uses_defaults(self):
         now = datetime.datetime(2026, 10, 21, 17, 15, tzinfo=EASTERN)

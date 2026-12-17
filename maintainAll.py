@@ -17,14 +17,23 @@ os.environ['NO_COLOR'] = '1'
 
 import config
 import interface_ibkr
-from maintenance_runners import run_stock_latest, run_tick_latest
+from maintenance_runners import (
+    run_futures_weekly_unit,
+    run_stock_latest,
+    run_term_structure,
+    run_tick_latest,
+)
 from maintenance_schedule import (
     EASTERN,
     IDLE_LANES,
     WorkItem,
+    futures_lane_due,
+    latest_cmes_week_session,
     latest_nyse_session,
     retry_delay,
     select_next_work,
+    stock_lane_due,
+    term_structure_due,
     tick_lane_due,
 )
 from maintenance_state import (
@@ -124,6 +133,12 @@ def default_runners(clock=eastern_now):
         'stock_latest': lambda work, ibkr, should_yield: run_stock_latest(
             ibkr, work.session, should_yield=should_yield
         ),
+        'futures_weekly': lambda work, ibkr, should_yield: (
+            run_futures_weekly_unit(ibkr, work.session, should_yield)
+        ),
+        'term_structure': lambda work, ibkr, should_yield: (
+            run_term_structure()
+        ),
     }
 
 
@@ -160,11 +175,12 @@ class Scheduler:
     def run_once(self, lane):
         now = self.clock()
         kind, requires_shared = self._lane_descriptor(lane)
-        session = (
-            latest_nyse_session(now)
-            if lane in ('tick_latest', 'stock_latest')
-            else None
-        )
+        if lane in ('tick_latest', 'stock_latest'):
+            session = latest_nyse_session(now)
+        elif lane in ('futures_weekly', 'term_structure'):
+            session = latest_cmes_week_session(now)
+        else:
+            session = None
         work = WorkItem(
             lane=lane,
             kind=kind,
@@ -189,15 +205,37 @@ class Scheduler:
             return 'timed', False
         if lane == 'stock_latest':
             return 'timed', True
+        if lane == 'futures_weekly':
+            return 'weekly', True
+        if lane == 'term_structure':
+            return 'derived', False
         raise ValueError('unknown lane: %s' % lane)
 
     def _higher_priority_due(self, lane, now):
+        states = self.store.all()
+        tick_state = states.get('tick_latest') or LaneState(
+            lane='tick_latest'
+        )
+        stock_state = states.get('stock_latest') or LaneState(
+            lane='stock_latest'
+        )
         if lane in IDLE_LANES:
-            states = self.store.all()
-            tick_state = states.get('tick_latest') or LaneState(
-                lane='tick_latest'
+            futures_state = states.get('futures_weekly') or LaneState(
+                lane='futures_weekly'
             )
-            return tick_lane_due(tick_state, now)
+            term_state = states.get('term_structure') or LaneState(
+                lane='term_structure'
+            )
+            return (
+                tick_lane_due(tick_state, now)
+                or stock_lane_due(stock_state, now)
+                or futures_lane_due(futures_state, now)
+                or term_structure_due(futures_state, term_state, now)
+            )
+        if lane == 'futures_weekly':
+            return tick_lane_due(tick_state, now) or stock_lane_due(
+                stock_state, now
+            )
         return False
 
     def _build_should_yield(self, work, now):

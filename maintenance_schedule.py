@@ -8,7 +8,9 @@ import pandas_market_calendars
 
 EASTERN = ZoneInfo('America/New_York')
 _NYSE = pandas_market_calendars.get_calendar('NYSE')
+_CMES = pandas_market_calendars.get_calendar('CMES')
 _DUE_TIME = datetime.time(17, 15)
+_FUTURES_DUE_TIME = datetime.time(17, 30)
 _LOOKBACK_DAYS = 21
 BACKOFF_MINUTES = (5, 10, 20, 40, 60)
 IDLE_LANES = ()
@@ -38,6 +40,31 @@ def latest_nyse_session(now):
         session_date = session.date()
         due = datetime.datetime.combine(
             session_date, _DUE_TIME, tzinfo=EASTERN
+        )
+        if due <= now:
+            latest = session_date.isoformat()
+    return latest
+
+
+def latest_cmes_week_session(now):
+    now = _as_eastern(now)
+    start = (now.date() - datetime.timedelta(days=_LOOKBACK_DAYS)).isoformat()
+    end = (now.date() + datetime.timedelta(days=1)).isoformat()
+    sessions = _CMES.valid_days(start_date=start, end_date=end)
+    sessions_by_week = {}
+    for session in sessions:
+        session_date = session.date()
+        if session_date.weekday() >= 5:
+            continue
+        iso = session_date.isocalendar()
+        key = (iso.year, iso.week)
+        if key not in sessions_by_week or session_date > sessions_by_week[key]:
+            sessions_by_week[key] = session_date
+    latest = None
+    for key in sorted(sessions_by_week):
+        session_date = sessions_by_week[key]
+        due = datetime.datetime.combine(
+            session_date, _FUTURES_DUE_TIME, tzinfo=EASTERN
         )
         if due <= now:
             latest = session_date.isoformat()
@@ -82,6 +109,36 @@ def stock_lane_due(state, now):
     return _daily_lane_due(state, now)
 
 
+def futures_lane_due(state, now):
+    session = latest_cmes_week_session(now)
+    if session is None:
+        return False
+    if not retry_ready(state, now):
+        return False
+    return (
+        state.last_success_session is None
+        or state.last_success_session < session
+    )
+
+
+def term_structure_due(futures_state, term_state, now):
+    session = latest_cmes_week_session(now)
+    if session is None:
+        return False
+    if (
+        futures_state is None
+        or futures_state.last_success_session is None
+        or futures_state.last_success_session < session
+    ):
+        return False
+    if not retry_ready(term_state, now):
+        return False
+    return (
+        term_state.last_success_session is None
+        or term_state.last_success_session < session
+    )
+
+
 def select_next_work(states, now, idle_cursor=0):
     from maintenance_state import LaneState
 
@@ -109,6 +166,38 @@ def select_next_work(states, now, idle_cursor=0):
                     kind='timed',
                     session=session,
                     requires_shared_ibkr=True,
+                ),
+                idle_cursor,
+            )
+
+    futures_state = states.get('futures_weekly') or LaneState(
+        lane='futures_weekly'
+    )
+    if futures_lane_due(futures_state, now):
+        week_session = latest_cmes_week_session(now)
+        if week_session is not None:
+            return (
+                WorkItem(
+                    lane='futures_weekly',
+                    kind='weekly',
+                    session=week_session,
+                    requires_shared_ibkr=True,
+                ),
+                idle_cursor,
+            )
+
+    term_state = states.get('term_structure') or LaneState(
+        lane='term_structure'
+    )
+    if term_structure_due(futures_state, term_state, now):
+        week_session = latest_cmes_week_session(now)
+        if week_session is not None:
+            return (
+                WorkItem(
+                    lane='term_structure',
+                    kind='derived',
+                    session=week_session,
+                    requires_shared_ibkr=False,
                 ),
                 idle_cursor,
             )

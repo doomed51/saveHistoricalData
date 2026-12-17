@@ -341,5 +341,109 @@ class TestUpdateRecordsConnection(unittest.TestCase):
         get_bars.assert_not_called()
 
 
+class TestFuturesWeeklyAndTermStructure(unittest.TestCase):
+    def setUp(self):
+        runners.reset_runner_cache()
+        self.addCleanup(runners.reset_runner_cache)
+        self.conn_ctx = MagicMock()
+        self.conn = self.conn_ctx.__enter__.return_value
+        self.conn_ctx.__exit__.return_value = False
+        self.no_work = {
+            'did_work': False,
+            'interrupted': False,
+            'tablename': None,
+            'phase': None,
+            'api_calls': 0,
+        }
+
+    def test_prepare_runs_once_per_week_and_again_for_a_new_week(self):
+        with patch.object(runners.futures_v2, 'prepare') as prepare, \
+             patch.object(
+                 runners.futures_v2,
+                 'run_work_unit',
+                 return_value=self.no_work,
+             ) as unit, \
+             patch.object(
+                 runners.futures_v2, 'is_complete', return_value=False
+             ), \
+             patch.object(
+                 runners.db, 'sqlite_connection', return_value=self.conn_ctx
+             ):
+            first = runners.run_futures_weekly_unit(
+                MagicMock(), '2026-10-23', lambda: False
+            )
+            second = runners.run_futures_weekly_unit(
+                MagicMock(), '2026-10-23', lambda: False
+            )
+            third = runners.run_futures_weekly_unit(
+                MagicMock(), '2026-10-30', lambda: False
+            )
+
+        self.assertEqual(first.status, 'progress')
+        self.assertEqual(second.status, 'progress')
+        self.assertEqual(third.status, 'progress')
+        self.assertEqual(prepare.call_count, 2)
+        self.assertEqual(unit.call_count, 3)
+
+    def test_futures_weekly_is_done_when_active_queue_is_complete(self):
+        should_yield = lambda: False
+        ibkr = MagicMock()
+        with patch.object(runners.futures_v2, 'prepare'), \
+             patch.object(
+                 runners.futures_v2,
+                 'run_work_unit',
+                 return_value=self.no_work,
+             ) as unit, \
+             patch.object(
+                 runners.futures_v2, 'is_complete', return_value=True
+             ) as complete, \
+             patch.object(
+                 runners.db, 'sqlite_connection', return_value=self.conn_ctx
+             ):
+            result = runners.run_futures_weekly_unit(
+                ibkr, '2026-10-23', should_yield
+            )
+
+        self.assertEqual(result.lane, 'futures_weekly')
+        self.assertEqual(result.status, 'done')
+        unit.assert_called_once_with(
+            self.conn, ibkr, active_only=True, should_yield=should_yield
+        )
+        complete.assert_called_once_with(self.conn, active_only=True)
+
+    def test_futures_weekly_reports_progress_when_work_was_done(self):
+        worked = {
+            'did_work': True,
+            'interrupted': False,
+            'tablename': 'ES_209912_1day',
+            'phase': 'forward',
+            'api_calls': 1,
+        }
+        with patch.object(runners.futures_v2, 'prepare'), \
+             patch.object(
+                 runners.futures_v2, 'run_work_unit', return_value=worked
+             ), \
+             patch.object(runners.futures_v2, 'is_complete') as complete, \
+             patch.object(
+                 runners.db, 'sqlite_connection', return_value=self.conn_ctx
+             ):
+            result = runners.run_futures_weekly_unit(
+                MagicMock(), '2026-10-23', lambda: False
+            )
+
+        self.assertEqual(result.status, 'progress')
+        complete.assert_not_called()
+
+    def test_term_structure_calls_the_builder(self):
+        with patch.object(
+            runners.term, 'update_term_structure_data'
+        ) as update:
+            result = runners.run_term_structure()
+
+        self.assertEqual(result.lane, 'term_structure')
+        self.assertEqual(result.status, 'done')
+        update.assert_called_once()
+
+
 if __name__ == '__main__':
     unittest.main()
