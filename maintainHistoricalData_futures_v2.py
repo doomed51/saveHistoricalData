@@ -257,7 +257,12 @@ def _set_active_contracts_in_progress_tracker(conn, ib):
             )
 
 
-def _get_work_queue(conn, interval):
+def prepare(conn, ib):
+    _initialize_progress_tracker(conn, ib)
+    _set_active_contracts_in_progress_tracker(conn, ib)
+
+
+def _get_work_queue(conn, interval, active_only=None):
     tracker = db.get_progress_tracker(conn, PROGRESS_TABLE)
     if tracker.empty:
         return tracker
@@ -265,12 +270,25 @@ def _get_work_queue(conn, interval):
     tracker = tracker.loc[(tracker['interval'] == interval) & (tracker['status'] != 'complete')].copy()
     
     tracker['expiry_dt'] = tracker['expiry'].apply(_parse_expiry_to_datetime)
+    if active_only is not None:
+        today = pd.Timestamp.now().normalize()
+        if active_only:
+            tracker = tracker.loc[tracker['expiry_dt'] >= today]
+        else:
+            tracker = tracker.loc[tracker['expiry_dt'] < today]
     tracker = tracker.sort_values(['expiry_dt', 'symbol']).reset_index(drop=True)
 
     return tracker
 
 
-def _forward_fetch_contract(conn, ib, row):
+def is_complete(conn, active_only=None):
+    for interval in TRACKED_INTERVALS:
+        if not _get_work_queue(conn, interval, active_only=active_only).empty:
+            return False
+    return True
+
+
+def _forward_fetch_contract(conn, ib, row, should_yield=None):
     symbol = row['symbol']
     expiry = str(row['expiry'])
     interval = row['interval']
@@ -297,7 +315,7 @@ def _forward_fetch_contract(conn, ib, row):
 
     if pd.isna(earliest_ts):
         print("Unable to determine earliest timestamp for %s. Skipping forward fetch." % tablename)
-        return 0
+        return 0, False
 
     cursor = pd.to_datetime(row['last_fetched_end_date'], errors='coerce')
     if pd.isna(cursor):
@@ -307,6 +325,8 @@ def _forward_fetch_contract(conn, ib, row):
     call_count = 0
 
     while cursor < target_end_date:
+        if should_yield is not None and should_yield():
+            return call_count, True
         next_end = min(cursor + pd.Timedelta(days=chunk_days), target_end_date)
         if next_end <= cursor:
             break
@@ -356,10 +376,10 @@ def _forward_fetch_contract(conn, ib, row):
         },
         PROGRESS_TABLE,
     )
-    return call_count
+    return call_count, False
 
 
-def _verify_and_fill_gaps(conn, ib, row, date_of_last_gap_date_polled):
+def _verify_and_fill_gaps(conn, ib, row, date_of_last_gap_date_polled, should_yield=None):
     symbol = row['symbol']
     expiry = str(row['expiry'])
     interval = row['interval']
@@ -370,6 +390,8 @@ def _verify_and_fill_gaps(conn, ib, row, date_of_last_gap_date_polled):
 
     call_count = 0
     while True:
+        if should_yield is not None and should_yield():
+            return call_count, True
         gap_date = find_next_gap_date_in_table(
             conn,
             tablename,
@@ -391,7 +413,7 @@ def _verify_and_fill_gaps(conn, ib, row, date_of_last_gap_date_polled):
                 },
                 PROGRESS_TABLE,
             )
-            return call_count
+            return call_count, False
 
         bars = ibkr.getBars_futures(
             ib,
@@ -429,86 +451,99 @@ def _verify_and_fill_gaps(conn, ib, row, date_of_last_gap_date_polled):
         # time.sleep(DEFAULT_SLEEP_SECONDS)
 
 
+def _last_gap_date_polled(conn, tablename):
+    try:
+        gap_metadata = db.getTable(conn, GAP_DATES_TABLE)
+    except Exception:
+        return None
+    if gap_metadata is None or gap_metadata.empty:
+        return None
+    if 'tablename' not in gap_metadata.columns or 'date_of_last_gap_date_polled' not in gap_metadata.columns:
+        return None
+    matching = gap_metadata.loc[gap_metadata['tablename'] == tablename]
+    if matching.empty:
+        return None
+    value = matching['date_of_last_gap_date_polled'].iloc[0]
+    if pd.isna(value):
+        return None
+    value = pd.to_datetime(value, errors='coerce')
+    if pd.isna(value):
+        return None
+    return value
+
+
+def run_work_unit(conn, ib, active_only=None, should_yield=None):
+    five_mins_ago = pd.Timestamp.now() - pd.Timedelta(minutes=5)
+
+    for interval in TRACKED_INTERVALS:
+        queue = _get_work_queue(conn, interval, active_only=active_only)
+        if queue.empty:
+            continue
+
+        queue = queue.loc[queue['updated_at'] < five_mins_ago].reset_index(drop=True)
+        if queue.empty:
+            continue
+
+        row = queue.iloc[0]
+        tablename = row['tablename']
+        status = row['status']
+
+        if status in ['not_started', 'forward_fetch_in_progress', 'active']:
+            api_calls, interrupted = _forward_fetch_contract(
+                conn, ib, row, should_yield=should_yield,
+            )
+            return {
+                'did_work': True,
+                'interrupted': interrupted,
+                'tablename': tablename,
+                'phase': 'forward',
+                'api_calls': api_calls,
+            }
+
+        if status == 'gap_fill_in_progress':
+            date_of_last_gap_date_polled = _last_gap_date_polled(conn, tablename)
+            api_calls, interrupted = _verify_and_fill_gaps(
+                conn, ib, row, date_of_last_gap_date_polled,
+                should_yield=should_yield,
+            )
+            return {
+                'did_work': True,
+                'interrupted': interrupted,
+                'tablename': tablename,
+                'phase': 'gap',
+                'api_calls': api_calls,
+            }
+
+    return {
+        'did_work': False,
+        'interrupted': False,
+        'tablename': None,
+        'phase': None,
+        'api_calls': 0,
+    }
+
+
 def main():
     ib = ibkr.setupConnection()
-    # ib.disconnect() 
-
-    # if (hasattr(ib, "isConnected") and not ib.isConnected()):
-    #     print("disconnected!")
-    #     ibkr._exit_if_disconnected(ib, "initial connection")
-    #     # ib.disconnect() 
-    #     # SystemExit(1)
-    # else:
-    #     print("connected!")
-    #     exit() 
-
     if ib is None:
         raise RuntimeError('Unable to connect to IBKR.')
 
     api_calls_since_refresh = 0
 
     with db.sqlite_connection(DB_NAME_FUTURES) as conn:
-        _initialize_progress_tracker(conn, ib)
-        _set_active_contracts_in_progress_tracker(conn, ib)
-        
-        # get gaps metadata 
-        gap_metadata = db.getTable(conn, GAP_DATES_TABLE)
-        gap_metadata['date_of_last_gap_date_polled'] = pd.to_datetime(gap_metadata['date_of_last_gap_date_polled'], errors='coerce')
+        prepare(conn, ib)
 
-        for interval in TRACKED_INTERVALS:
-        # for interval in ['1 min']:
-            print('%s: [yellow]Starting interval pass: %s[/yellow]' % (datetime.now().strftime('%H:%M:%S'), interval))
-            
-            while True:
-                queue = _get_work_queue(conn, interval)
-                
-                # remove rows updated within the last 5 mins to avoid potential race conditions
-                five_mins_ago = pd.Timestamp.now() - pd.Timedelta(minutes=5)
-                queue = queue.loc[queue['updated_at'] < five_mins_ago].reset_index(drop=True)
-                
-                if queue.empty:
-                    break
+        while True:
+            result = run_work_unit(conn, ib, active_only=None)
+            if not result['did_work']:
+                break
 
-                row = queue.iloc[0]
-                print(
-                    '%s: [yellow]Processing %s %s %s[/yellow]' % (
-                        datetime.now().strftime('%H:%M:%S'),
-                        row['symbol'],
-                        row['expiry'],
-                        row['interval'],
-                    )
-                )
-
-
-                ################## FORWARD FETCH
-                if row['status'] in ['not_started', 'forward_fetch_in_progress', 'active']:
-                    print('%s: [yellow]============================== Starting forward fetch for %s %s %s ==============================[/yellow]' % (datetime.now().strftime('%H:%M:%S'), row['symbol'], row['expiry'], row['interval']))
-                    api_calls_since_refresh += _forward_fetch_contract(conn, ib, row)
-
-                refreshed_row = _get_work_queue(conn, interval)
-                if not refreshed_row.empty:
-                    refreshed_row = refreshed_row.loc[
-                        refreshed_row['tablename'] == row['tablename']
-                    ]
-                
-
-                ################## GAP FILL 
-                if not refreshed_row.empty and refreshed_row.iloc[0]['status'] == 'gap_fill_in_progress':
-                    print('%s: [yellow]============================== Starting gap fill for %s %s %s ==============================[/yellow]' % (datetime.now().strftime('%H:%M:%S'), refreshed_row.iloc[0]['symbol'], refreshed_row.iloc[0]['expiry'], refreshed_row.iloc[0]['interval']))
-
-
-                    date_of_last_gap_date_polled = gap_metadata.loc[
-                        (gap_metadata['tablename'] == refreshed_row.iloc[0]['tablename'])]['date_of_last_gap_date_polled'].iloc[0] if not gap_metadata.loc[
-                        (gap_metadata['tablename'] == refreshed_row.iloc[0]['tablename'])]['date_of_last_gap_date_polled'].empty else None
-
-
-                    api_calls_since_refresh += _verify_and_fill_gaps(conn, ib, refreshed_row.iloc[0], date_of_last_gap_date_polled)
-
-                max_calls = int(getattr(config, 'ibkr_max_consecutive_calls', 50))
-                if api_calls_since_refresh >= max_calls:
-                    print('%s: [yellow]Refreshing IBKR connection[/yellow]' % datetime.now().strftime('%H:%M:%S'))
-                    ib = ibkr.refreshConnection(ib)
-                    api_calls_since_refresh = 0
+            api_calls_since_refresh += result.get('api_calls', 0)
+            max_calls = int(getattr(config, 'ibkr_max_consecutive_calls', 50))
+            if api_calls_since_refresh >= max_calls:
+                print('%s: [yellow]Refreshing IBKR connection[/yellow]' % datetime.now().strftime('%H:%M:%S'))
+                ib = ibkr.refreshConnection(ib)
+                api_calls_since_refresh = 0
 
     print('%s: [green]Completed futures v2 maintenance run.[/green]' % datetime.now().strftime('%H:%M:%S'))
 
