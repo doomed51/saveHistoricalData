@@ -2,7 +2,6 @@
 
 import dataclasses
 
-import app_logging
 import config
 import getHistoricalData as historical
 import interface_localDB as db
@@ -182,22 +181,6 @@ def run_term_structure():
     return LaneResult(lane='term_structure', status='done')
 
 
-def _log_tick_run_completed(command, summary, start_date=None, end_date=None):
-    summary = summary or {}
-    app_logging.info(
-        tick.LOGGER_NAME,
-        'tick.run_completed',
-        'tick run completed',
-        command=command,
-        start_date=summary.get('start_date', start_date),
-        end_date=summary.get('end_date', end_date),
-        processed=summary.get('processed', 0),
-        skipped=summary.get('skipped', 0),
-        stopped_early=summary.get('stopped_early', False),
-        status_counts=summary.get('status_counts', {}),
-    )
-
-
 def run_tick_backfill_unit(max_runtime_minutes, now, should_yield=None):
     if now.tzinfo is None:
         now_et = now.replace(tzinfo=EASTERN).replace(tzinfo=None)
@@ -220,14 +203,15 @@ def run_tick_backfill_unit(max_runtime_minutes, now, should_yield=None):
             end_date,
             max_runtime_minutes=max_runtime_minutes,
             should_yield=should_yield,
-        ) or {}
-    _log_tick_run_completed('backfill', summary, start_date, end_date)
+        )
+    tick.log_run_completed(
+        summary, command='backfill', start_date=start_date, end_date=end_date
+    )
     status_counts = summary.get('status_counts', {})
-    processed = summary.get('processed', 0)
     detail = {
         'start_date': start_date,
         'end_date': end_date,
-        'processed': processed,
+        'processed': summary['processed'],
         'stopped_early': summary.get('stopped_early', False),
         'status_counts': status_counts,
     }
@@ -238,7 +222,7 @@ def run_tick_backfill_unit(max_runtime_minutes, now, should_yield=None):
             error='tick backfill failed %d session(s)' % status_counts['failed'],
             detail=detail,
         )
-    if summary.get('stopped_early') or processed > 0:
+    if summary.get('stopped_early') or summary['processed'] > 0:
         status = 'progress'
     else:
         status = 'done'
@@ -269,7 +253,7 @@ def run_tick_latest(now, session=None, should_yield=None):
             should_yield=should_yield,
         )
         status = _tick_session_status(conn, target)
-    _log_tick_run_completed('daily', summary)
+    tick.log_run_completed(summary, command='daily')
 
     if status in ('complete', 'unavailable'):
         return LaneResult(

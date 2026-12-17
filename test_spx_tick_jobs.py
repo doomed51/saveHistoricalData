@@ -972,6 +972,44 @@ class TestCliBackfill(CliTestCase):
         self.assertEqual(warning['error'], 'disconnect boom')
         self.assertNotIn('traceback', warning)
 
+    def test_disconnect_failure_with_empty_message_records_error_type(self):
+        class SilentDisconnectFailure(FakeIbkr):
+            def disconnect(self):
+                super().disconnect()
+                raise RuntimeError()
+
+        argv = [
+            '--backfill',
+            '--start', '2026-11-16',
+            '--end', '2026-11-20',
+            '--db-path', self.db_path,
+        ]
+        with patch.object(
+            interface_ibkr,
+            'setupConnection',
+            return_value=SilentDisconnectFailure(),
+        ), patch.object(
+            maintainSPXTicks,
+            'run_backfill',
+            return_value=_job_fixture(
+                start_date='2026-11-16', end_date='2026-11-20'
+            ),
+        ):
+            code = main(argv)
+
+        self.assertEqual(code, 0)
+        warnings = [
+            record
+            for record in self._records()
+            if record['event'] == 'tick.disconnect_failed'
+        ]
+        self.assertEqual(len(warnings), 1)
+        warning = warnings[0]
+        self.assertEqual(warning['level'], 'WARN')
+        self.assertEqual(warning['error_type'], 'RuntimeError')
+        self.assertEqual(warning['error'], 'RuntimeError')
+        self.assertNotIn('traceback', warning)
+
     def test_connection_exit_returns_one_and_records_command_failure(self):
         argv = [
             '--backfill',
