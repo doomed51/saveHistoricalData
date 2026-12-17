@@ -20,6 +20,7 @@ import interface_ibkr
 from maintenance_runners import (
     run_futures_weekly_unit,
     run_stock_latest,
+    run_stock_prehistory_unit,
     run_term_structure,
     run_tick_latest,
 )
@@ -139,6 +140,9 @@ def default_runners(clock=eastern_now):
         'term_structure': lambda work, ibkr, should_yield: (
             run_term_structure()
         ),
+        'stock_prehistory': lambda work, ibkr, should_yield: (
+            run_stock_prehistory_unit(ibkr, should_yield)
+        ),
     }
 
 
@@ -209,6 +213,8 @@ class Scheduler:
             return 'weekly', True
         if lane == 'term_structure':
             return 'derived', False
+        if lane in IDLE_LANES:
+            return 'idle', lane in ('stock_prehistory', 'futures_backfill')
         raise ValueError('unknown lane: %s' % lane)
 
     def _higher_priority_due(self, lane, now):

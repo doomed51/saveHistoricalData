@@ -614,7 +614,7 @@ def getMissingIntervals(records, type = 'stock'):
     ## return the missing symbol-interval combos
     return missingCombos
 
-def updatePreHistoricData(ibkr, should_yield=None):
+def updatePreHistoricData(ibkr, should_yield=None, refresh_connection=True):
     """
     Updates a chunk of pre-histric data for existing records  
     __
@@ -623,6 +623,8 @@ def updatePreHistoricData(ibkr, should_yield=None):
     1. Select records with numMissingBusinessDays > 5
     2. Get history from ibkr
     3. Save history to db
+    ``refresh_connection`` disables periodic reconnects for a supplied
+    connection owned by another caller.
     """
     print('%s: [yellow]Updating pre-history...\n[/yellow]'%(datetime.datetime.now().strftime("%H:%M:%S")))
     print('[green]----------------------------------------[/green]')
@@ -745,7 +747,7 @@ def updatePreHistoricData(ibkr, should_yield=None):
                 if lookback_days <= 0:
                     break
 
-                if ibkr_call_count and ibkr_call_count % max_consecutive_calls == 0:
+                if refresh_connection and ibkr_call_count and ibkr_call_count % max_consecutive_calls == 0:
                     ibkr = ib.refreshConnection(ibkr)
 
                 try:

@@ -106,6 +106,10 @@ class TestScheduler(unittest.TestCase):
         self.store.record_success('stock_latest', NOW, session='2026-10-21')
         self.store.record_success('futures_weekly', NOW, session='2026-10-16')
         self.store.record_success('term_structure', NOW, session='2026-10-16')
+        self.store.record_failure(
+            'stock_prehistory', NOW, 'parked',
+            NOW + datetime.timedelta(days=1),
+        )
         current = {'now': NOW}
         scheduler = maintainAll.Scheduler(
             self.store,
@@ -294,6 +298,10 @@ class TestScheduler(unittest.TestCase):
         self.store.record_success('tick_latest', NOW, session='2026-10-21')
         self.store.record_success('futures_weekly', NOW, session='2026-10-16')
         self.store.record_success('term_structure', NOW, session='2026-10-16')
+        self.store.record_failure(
+            'stock_prehistory', NOW, 'parked',
+            NOW + datetime.timedelta(days=1),
+        )
         self.runners['stock_latest'] = Mock(
             return_value=LaneResult(
                 'stock_latest', 'retry', error='SPX daily bar missing'
@@ -418,6 +426,10 @@ class TestScheduler(unittest.TestCase):
             datetime.datetime(2026, 10, 16, 18, 0, tzinfo=EASTERN),
             session='2026-10-16',
         )
+        self.store.record_failure(
+            'stock_prehistory', NOW_FRIDAY, 'parked',
+            NOW_FRIDAY + datetime.timedelta(days=1),
+        )
         weekly_runner = Mock(
             return_value=LaneResult(
                 'futures_weekly', 'retry', error='not complete'
@@ -457,6 +469,10 @@ class TestScheduler(unittest.TestCase):
         )
         self.store.record_success(
             'futures_weekly', NOW_FRIDAY, session='2026-10-23'
+        )
+        self.store.record_failure(
+            'stock_prehistory', NOW_FRIDAY, 'parked',
+            NOW_FRIDAY + datetime.timedelta(days=1),
         )
         term_runner = Mock(
             return_value=LaneResult('term_structure', 'done')
@@ -504,6 +520,128 @@ class TestScheduler(unittest.TestCase):
 
         self.assertEqual(work.kind, 'timed')
         self.assertEqual(seen, [False])
+
+    def _complete_timed_lanes(self, now, tick_session, stock_session,
+                              week_session):
+        self.store.record_success(
+            'tick_latest', now, session=tick_session
+        )
+        self.store.record_success(
+            'stock_latest', now, session=stock_session
+        )
+        self.store.record_success(
+            'futures_weekly', now, session=week_session
+        )
+        self.store.record_success(
+            'term_structure', now, session=week_session
+        )
+
+    def test_idle_stock_prehistory_runs_bounded_with_shared_connection(self):
+        off_hours = datetime.datetime(2026, 10, 21, 12, 0, tzinfo=EASTERN)
+        self._complete_timed_lanes(
+            off_hours, '2026-10-20', '2026-10-20', '2026-10-16'
+        )
+        connections = MagicMock()
+        shared = MagicMock()
+        connections.get.return_value = shared
+        clock = {'now': off_hours}
+        seen = {}
+
+        def prehistory_runner(work, ibkr, should_yield):
+            seen['kind'] = work.kind
+            seen['session'] = work.session
+            seen['shared'] = ibkr is shared
+            clock['now'] = off_hours + datetime.timedelta(minutes=16)
+            seen['yield'] = should_yield()
+            return LaneResult('stock_prehistory', 'progress')
+
+        scheduler = maintainAll.Scheduler(
+            self.store,
+            {'stock_prehistory': prehistory_runner},
+            connections=connections,
+            clock=lambda: clock['now'],
+            log_dir=self.log_dir,
+        )
+
+        work = scheduler.step(off_hours)
+
+        self.assertEqual(work.lane, 'stock_prehistory')
+        self.assertEqual(work.kind, 'idle')
+        self.assertIsNone(work.session)
+        self.assertEqual(seen['kind'], 'idle')
+        self.assertIsNone(seen['session'])
+        self.assertTrue(seen['shared'])
+        self.assertTrue(seen['yield'])
+        connections.get.assert_called_once()
+        self.assertIsNone(
+            self.store.get('stock_prehistory').last_success_session
+        )
+        self.assertEqual(
+            self.store.get('tick_latest').last_success_session, '2026-10-20'
+        )
+        self.assertEqual(
+            self.store.get('stock_latest').last_success_session, '2026-10-20'
+        )
+
+    def test_idle_yields_when_timed_lane_becomes_due(self):
+        before = datetime.datetime(2026, 10, 21, 17, 14, tzinfo=EASTERN)
+        self._complete_timed_lanes(
+            before, '2026-10-20', '2026-10-20', '2026-10-16'
+        )
+        clock = {'now': before}
+        seen = []
+
+        def prehistory_runner(work, ibkr, should_yield):
+            clock['now'] = datetime.datetime(
+                2026, 10, 21, 17, 15, tzinfo=EASTERN
+            )
+            seen.append(should_yield())
+            return LaneResult('stock_prehistory', 'progress')
+
+        connections = MagicMock()
+        connections.get.return_value = MagicMock()
+        scheduler = maintainAll.Scheduler(
+            self.store,
+            {'stock_prehistory': prehistory_runner},
+            connections=connections,
+            clock=lambda: clock['now'],
+            log_dir=self.log_dir,
+        )
+
+        scheduler.step(before)
+
+        self.assertEqual(seen, [True])
+
+    def test_idle_failure_retries_with_backoff(self):
+        off_hours = datetime.datetime(2026, 10, 21, 12, 0, tzinfo=EASTERN)
+        self._complete_timed_lanes(
+            off_hours, '2026-10-20', '2026-10-20', '2026-10-16'
+        )
+        runner = Mock(side_effect=ConnectionError('idle failed'))
+        connections = MagicMock()
+        connections.get.return_value = MagicMock()
+        scheduler = maintainAll.Scheduler(
+            self.store,
+            {'stock_prehistory': runner},
+            connections=connections,
+            clock=lambda: off_hours,
+            log_dir=self.log_dir,
+        )
+
+        work = scheduler.step(off_hours)
+
+        self.assertEqual(work.lane, 'stock_prehistory')
+        state = self.store.get('stock_prehistory')
+        self.assertEqual(state.attempt_count, 1)
+        self.assertEqual(
+            datetime.datetime.fromisoformat(state.next_attempt_at),
+            off_hours + datetime.timedelta(minutes=5),
+        )
+        self.assertIn('idle failed', state.last_error)
+        connections.invalidate.assert_called_once()
+        self.assertIsNone(scheduler.step(off_hours))
+        scheduler.step(off_hours + datetime.timedelta(minutes=5))
+        self.assertEqual(runner.call_count, 2)
 
     def test_status_text_lists_every_lane_with_state(self):
         next_attempt = NOW + datetime.timedelta(minutes=5)

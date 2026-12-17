@@ -83,6 +83,16 @@ def run_stock_latest(ibkr, session, now=None, should_yield=None):
     )
 
 
+def run_stock_prehistory_unit(ibkr, should_yield):
+    interrupted = historical.updatePreHistoricData(
+        ibkr, should_yield=should_yield, refresh_connection=False
+    )
+    return LaneResult(
+        lane='stock_prehistory',
+        status='progress' if interrupted else 'done',
+    )
+
+
 def run_futures_weekly_unit(ibkr, week_session, should_yield):
     global _PREPARED_WEEK
     with db.sqlite_connection(config.dbname_futures) as conn:

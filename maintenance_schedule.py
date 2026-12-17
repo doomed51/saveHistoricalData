@@ -13,7 +13,7 @@ _DUE_TIME = datetime.time(17, 15)
 _FUTURES_DUE_TIME = datetime.time(17, 30)
 _LOOKBACK_DAYS = 21
 BACKOFF_MINUTES = (5, 10, 20, 40, 60)
-IDLE_LANES = ()
+IDLE_LANES = ('stock_prehistory',)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -201,4 +201,22 @@ def select_next_work(states, now, idle_cursor=0):
                 ),
                 idle_cursor,
             )
+
+    for offset in range(len(IDLE_LANES)):
+        lane = IDLE_LANES[(idle_cursor + offset) % len(IDLE_LANES)]
+        idle_state = states.get(lane) or LaneState(lane=lane)
+        if not retry_ready(idle_state, now):
+            continue
+        next_cursor = (idle_cursor + offset + 1) % len(IDLE_LANES)
+        return (
+            WorkItem(
+                lane=lane,
+                kind='idle',
+                session=None,
+                requires_shared_ibkr=lane in (
+                    'stock_prehistory', 'futures_backfill'
+                ),
+            ),
+            next_cursor,
+        )
     return None, idle_cursor

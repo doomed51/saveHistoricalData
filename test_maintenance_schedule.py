@@ -293,7 +293,7 @@ class TestSelection(unittest.TestCase):
         self.assertTrue(tick_lane_due(LaneState(lane='tick_latest'), now))
         self.assertTrue(stock_lane_due(LaneState(lane='stock_latest'), now))
 
-    def test_no_work_when_all_lanes_succeeded(self):
+    def test_idle_selected_when_all_timed_lanes_succeeded(self):
         now = datetime.datetime(2026, 10, 21, 18, 0, tzinfo=EASTERN)
         states = {
             'tick_latest': LaneState(
@@ -310,7 +310,8 @@ class TestSelection(unittest.TestCase):
             ),
         }
         work, _ = select_next_work(states, now)
-        self.assertIsNone(work)
+        self.assertEqual(work.lane, 'stock_prehistory')
+        self.assertEqual(work.kind, 'idle')
 
     def test_stock_backoff_skips_to_futures_weekly(self):
         now = datetime.datetime(2026, 10, 21, 17, 15, tzinfo=EASTERN)
@@ -359,7 +360,8 @@ class TestSelection(unittest.TestCase):
 
         states['term_structure'].last_success_session = '2026-10-23'
         work, _ = select_next_work(states, now)
-        self.assertIsNone(work)
+        self.assertEqual(work.lane, 'stock_prehistory')
+        self.assertEqual(work.kind, 'idle')
 
     def test_term_structure_not_selected_before_futures_success(self):
         now = datetime.datetime(2026, 10, 24, 9, 0, tzinfo=EASTERN)
@@ -375,6 +377,74 @@ class TestSelection(unittest.TestCase):
         }
         work, _ = select_next_work(states, now)
         self.assertEqual(work.lane, 'futures_weekly')
+
+    def _completed_states(self):
+        return {
+            'tick_latest': LaneState(
+                lane='tick_latest', last_success_session='2026-10-20'
+            ),
+            'stock_latest': LaneState(
+                lane='stock_latest', last_success_session='2026-10-20'
+            ),
+            'futures_weekly': LaneState(
+                lane='futures_weekly', last_success_session='2026-10-16'
+            ),
+            'term_structure': LaneState(
+                lane='term_structure', last_success_session='2026-10-16'
+            ),
+        }
+
+    def test_idle_selected_when_no_timed_lane_is_due(self):
+        now = datetime.datetime(2026, 10, 21, 12, 0, tzinfo=EASTERN)
+        states = self._completed_states()
+
+        work, cursor = select_next_work(states, now)
+
+        self.assertEqual(work.lane, 'stock_prehistory')
+        self.assertEqual(work.kind, 'idle')
+        self.assertIsNone(work.session)
+        self.assertTrue(work.requires_shared_ibkr)
+        self.assertEqual(cursor, 0)
+
+    def test_idle_skips_lane_whose_retry_is_not_ready(self):
+        now = datetime.datetime(2026, 10, 21, 12, 0, tzinfo=EASTERN)
+        states = self._completed_states()
+        states['stock_prehistory'] = LaneState(
+            lane='stock_prehistory',
+            next_attempt_at=(now + datetime.timedelta(minutes=5)).isoformat(),
+        )
+
+        work, cursor = select_next_work(states, now)
+
+        self.assertIsNone(work)
+        self.assertEqual(cursor, 0)
+
+    def test_idle_runs_between_timed_retries_and_yields_when_retry_due(self):
+        now = datetime.datetime(2026, 10, 21, 17, 15, tzinfo=EASTERN)
+        states = {
+            'tick_latest': LaneState(
+                lane='tick_latest', last_success_session='2026-10-21'
+            ),
+            'stock_latest': LaneState(
+                lane='stock_latest',
+                last_success_session='2026-10-20',
+                next_attempt_at=(now + datetime.timedelta(minutes=5)).isoformat(),
+            ),
+            'futures_weekly': LaneState(
+                lane='futures_weekly', last_success_session='2026-10-16'
+            ),
+            'term_structure': LaneState(
+                lane='term_structure', last_success_session='2026-10-16'
+            ),
+        }
+
+        work, _ = select_next_work(states, now)
+        self.assertEqual(work.lane, 'stock_prehistory')
+
+        work, _ = select_next_work(
+            states, now + datetime.timedelta(minutes=5)
+        )
+        self.assertEqual(work.lane, 'stock_latest')
 
     def test_missing_state_uses_defaults(self):
         now = datetime.datetime(2026, 10, 21, 17, 15, tzinfo=EASTERN)

@@ -203,6 +203,31 @@ class TestStockLatest(unittest.TestCase):
         benchmark.assert_not_called()
         splits.assert_not_called()
 
+    def test_stock_prehistory_maps_interrupted_to_progress(self):
+        should_yield = lambda: False
+        fake_ib = MagicMock()
+        with patch.object(
+            runners.historical,
+            'updatePreHistoricData',
+            return_value=True,
+        ) as update:
+            result = runners.run_stock_prehistory_unit(fake_ib, should_yield)
+
+        self.assertEqual(result.lane, 'stock_prehistory')
+        self.assertEqual(result.status, 'progress')
+        update.assert_called_once_with(
+            fake_ib, should_yield=should_yield, refresh_connection=False
+        )
+
+    def test_stock_prehistory_maps_completion_to_done(self):
+        with patch.object(
+            runners.historical, 'updatePreHistoricData', return_value=False
+        ):
+            result = runners.run_stock_prehistory_unit(
+                MagicMock(), lambda: False
+            )
+        self.assertEqual(result.status, 'done')
+
     def test_benchmark_latest_date_reads_max_date_from_index_table(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = os.path.join(tmp, 'stock.db')
