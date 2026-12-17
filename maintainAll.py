@@ -18,6 +18,7 @@ os.environ['NO_COLOR'] = '1'
 import config
 import interface_ibkr
 from maintenance_runners import (
+    run_futures_backfill_unit,
     run_futures_weekly_unit,
     run_stock_latest,
     run_stock_prehistory_unit,
@@ -142,6 +143,9 @@ def default_runners(clock=eastern_now):
         ),
         'stock_prehistory': lambda work, ibkr, should_yield: (
             run_stock_prehistory_unit(ibkr, should_yield)
+        ),
+        'futures_backfill': lambda work, ibkr, should_yield: (
+            run_futures_backfill_unit(ibkr, should_yield)
         ),
     }
 

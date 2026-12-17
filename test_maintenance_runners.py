@@ -459,6 +459,56 @@ class TestFuturesWeeklyAndTermStructure(unittest.TestCase):
         self.assertEqual(result.status, 'progress')
         complete.assert_not_called()
 
+    def test_futures_backfill_prepares_once_and_uses_expired_queue(self):
+        worked = {
+            'did_work': True,
+            'interrupted': False,
+            'tablename': 'ES_202001_1day',
+            'phase': 'forward',
+            'api_calls': 1,
+        }
+        should_yield = lambda: False
+        ibkr = MagicMock()
+        with patch.object(runners.futures_v2, 'prepare') as prepare, \
+             patch.object(
+                 runners.futures_v2, 'run_work_unit', return_value=worked
+             ) as unit, \
+             patch.object(
+                 runners.db, 'sqlite_connection', return_value=self.conn_ctx
+             ):
+            first = runners.run_futures_backfill_unit(ibkr, should_yield)
+            second = runners.run_futures_backfill_unit(ibkr, should_yield)
+
+        self.assertEqual(first.lane, 'futures_backfill')
+        self.assertEqual(first.status, 'progress')
+        self.assertEqual(second.status, 'progress')
+        prepare.assert_called_once()
+        self.assertEqual(unit.call_count, 2)
+        unit.assert_called_with(
+            self.conn, ibkr, active_only=False, should_yield=should_yield
+        )
+
+    def test_futures_backfill_empty_queue_is_done(self):
+        with patch.object(runners.futures_v2, 'prepare'), \
+             patch.object(
+                 runners.futures_v2,
+                 'run_work_unit',
+                 return_value=self.no_work,
+             ) as unit, \
+             patch.object(runners.futures_v2, 'is_complete') as complete, \
+             patch.object(
+                 runners.db, 'sqlite_connection', return_value=self.conn_ctx
+             ):
+            result = runners.run_futures_backfill_unit(
+                MagicMock(), lambda: False
+            )
+
+        self.assertEqual(result.lane, 'futures_backfill')
+        self.assertEqual(result.status, 'done')
+        unit.assert_called_once()
+        self.assertIs(unit.call_args.kwargs['active_only'], False)
+        complete.assert_not_called()
+
     def test_term_structure_calls_the_builder(self):
         with patch.object(
             runners.term, 'update_term_structure_data'

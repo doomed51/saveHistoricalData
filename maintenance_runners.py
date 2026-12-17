@@ -12,11 +12,13 @@ import maintainTermStructure as term
 from maintenance_schedule import EASTERN, latest_nyse_session
 
 _PREPARED_WEEK = None
+_PREPARED_BACKFILL = False
 
 
 def reset_runner_cache():
-    global _PREPARED_WEEK
+    global _PREPARED_WEEK, _PREPARED_BACKFILL
     _PREPARED_WEEK = None
+    _PREPARED_BACKFILL = False
 
 
 @dataclasses.dataclass
@@ -123,6 +125,28 @@ def run_futures_weekly_unit(ibkr, week_session, should_yield):
         lane='futures_weekly',
         status='progress',
         detail={'week_session': week_session},
+    )
+
+
+def run_futures_backfill_unit(ibkr, should_yield):
+    global _PREPARED_BACKFILL
+    with db.sqlite_connection(config.dbname_futures) as conn:
+        if not _PREPARED_BACKFILL:
+            futures_v2.prepare(conn, ibkr)
+            _PREPARED_BACKFILL = True
+        result = futures_v2.run_work_unit(
+            conn, ibkr, active_only=False, should_yield=should_yield
+        )
+    if not result['did_work']:
+        return LaneResult(lane='futures_backfill', status='done')
+    return LaneResult(
+        lane='futures_backfill',
+        status='progress',
+        detail={
+            'tablename': result.get('tablename'),
+            'phase': result.get('phase'),
+            'interrupted': result.get('interrupted', False),
+        },
     )
 
 

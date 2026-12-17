@@ -13,6 +13,7 @@ LANES = (
     'futures_weekly',
     'term_structure',
     'stock_prehistory',
+    'futures_backfill',
 )
 
 TABLE_NAME = 'maintenance_state'

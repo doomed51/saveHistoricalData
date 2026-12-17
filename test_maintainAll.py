@@ -38,6 +38,12 @@ class TestScheduler(unittest.TestCase):
         kwargs.setdefault('log_dir', self.log_dir)
         return maintainAll.Scheduler(self.store, self.runners, **kwargs)
 
+    def _park_idle_lanes(self, now):
+        for lane in ('stock_prehistory', 'futures_backfill'):
+            self.store.record_failure(
+                lane, now, 'parked', now + datetime.timedelta(days=1)
+            )
+
     def test_step_runs_tick_latest_and_records_success(self):
         scheduler = self.make_scheduler()
         work = scheduler.step(NOW)
@@ -106,10 +112,7 @@ class TestScheduler(unittest.TestCase):
         self.store.record_success('stock_latest', NOW, session='2026-10-21')
         self.store.record_success('futures_weekly', NOW, session='2026-10-16')
         self.store.record_success('term_structure', NOW, session='2026-10-16')
-        self.store.record_failure(
-            'stock_prehistory', NOW, 'parked',
-            NOW + datetime.timedelta(days=1),
-        )
+        self._park_idle_lanes(NOW)
         current = {'now': NOW}
         scheduler = maintainAll.Scheduler(
             self.store,
@@ -298,10 +301,7 @@ class TestScheduler(unittest.TestCase):
         self.store.record_success('tick_latest', NOW, session='2026-10-21')
         self.store.record_success('futures_weekly', NOW, session='2026-10-16')
         self.store.record_success('term_structure', NOW, session='2026-10-16')
-        self.store.record_failure(
-            'stock_prehistory', NOW, 'parked',
-            NOW + datetime.timedelta(days=1),
-        )
+        self._park_idle_lanes(NOW)
         self.runners['stock_latest'] = Mock(
             return_value=LaneResult(
                 'stock_latest', 'retry', error='SPX daily bar missing'
@@ -426,10 +426,7 @@ class TestScheduler(unittest.TestCase):
             datetime.datetime(2026, 10, 16, 18, 0, tzinfo=EASTERN),
             session='2026-10-16',
         )
-        self.store.record_failure(
-            'stock_prehistory', NOW_FRIDAY, 'parked',
-            NOW_FRIDAY + datetime.timedelta(days=1),
-        )
+        self._park_idle_lanes(NOW_FRIDAY)
         weekly_runner = Mock(
             return_value=LaneResult(
                 'futures_weekly', 'retry', error='not complete'
@@ -470,10 +467,7 @@ class TestScheduler(unittest.TestCase):
         self.store.record_success(
             'futures_weekly', NOW_FRIDAY, session='2026-10-23'
         )
-        self.store.record_failure(
-            'stock_prehistory', NOW_FRIDAY, 'parked',
-            NOW_FRIDAY + datetime.timedelta(days=1),
-        )
+        self._park_idle_lanes(NOW_FRIDAY)
         term_runner = Mock(
             return_value=LaneResult('term_structure', 'done')
         )
@@ -612,10 +606,59 @@ class TestScheduler(unittest.TestCase):
 
         self.assertEqual(seen, [True])
 
+    def test_idle_rotation_runs_stock_prehistory_then_futures_backfill(self):
+        off_hours = datetime.datetime(2026, 10, 21, 12, 0, tzinfo=EASTERN)
+        self._complete_timed_lanes(
+            off_hours, '2026-10-20', '2026-10-20', '2026-10-16'
+        )
+        connections = MagicMock()
+        shared = MagicMock()
+        connections.get.return_value = shared
+        calls = []
+
+        def runner_for(lane):
+            def run(work, ibkr, should_yield):
+                calls.append((lane, ibkr is shared))
+                return LaneResult(lane, 'progress')
+            return run
+
+        scheduler = maintainAll.Scheduler(
+            self.store,
+            {
+                'stock_prehistory': runner_for('stock_prehistory'),
+                'futures_backfill': runner_for('futures_backfill'),
+            },
+            connections=connections,
+            clock=lambda: off_hours,
+            log_dir=self.log_dir,
+        )
+
+        first = scheduler.step(off_hours)
+        second = scheduler.step(off_hours)
+
+        self.assertEqual(
+            [first.lane, second.lane],
+            ['stock_prehistory', 'futures_backfill'],
+        )
+        self.assertEqual(
+            calls,
+            [('stock_prehistory', True), ('futures_backfill', True)],
+        )
+        self.assertEqual(
+            self.store.get('tick_latest').last_success_session, '2026-10-20'
+        )
+        self.assertIsNone(
+            self.store.get('futures_backfill').last_success_session
+        )
+
     def test_idle_failure_retries_with_backoff(self):
         off_hours = datetime.datetime(2026, 10, 21, 12, 0, tzinfo=EASTERN)
         self._complete_timed_lanes(
             off_hours, '2026-10-20', '2026-10-20', '2026-10-16'
+        )
+        self.store.record_failure(
+            'futures_backfill', off_hours, 'parked',
+            off_hours + datetime.timedelta(days=1),
         )
         runner = Mock(side_effect=ConnectionError('idle failed'))
         connections = MagicMock()

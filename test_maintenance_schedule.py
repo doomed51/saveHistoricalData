@@ -404,9 +404,9 @@ class TestSelection(unittest.TestCase):
         self.assertEqual(work.kind, 'idle')
         self.assertIsNone(work.session)
         self.assertTrue(work.requires_shared_ibkr)
-        self.assertEqual(cursor, 0)
+        self.assertEqual(cursor, 1)
 
-    def test_idle_skips_lane_whose_retry_is_not_ready(self):
+    def test_idle_skips_blocked_lane_and_selects_next(self):
         now = datetime.datetime(2026, 10, 21, 12, 0, tzinfo=EASTERN)
         states = self._completed_states()
         states['stock_prehistory'] = LaneState(
@@ -416,8 +416,46 @@ class TestSelection(unittest.TestCase):
 
         work, cursor = select_next_work(states, now)
 
+        self.assertEqual(work.lane, 'futures_backfill')
+        self.assertEqual(work.kind, 'idle')
+        self.assertTrue(work.requires_shared_ibkr)
+        self.assertEqual(cursor, 0)
+
+    def test_idle_returns_none_when_all_idle_lanes_are_blocked(self):
+        now = datetime.datetime(2026, 10, 21, 12, 0, tzinfo=EASTERN)
+        states = self._completed_states()
+        retry_at = (now + datetime.timedelta(minutes=5)).isoformat()
+        states['stock_prehistory'] = LaneState(
+            lane='stock_prehistory', next_attempt_at=retry_at
+        )
+        states['futures_backfill'] = LaneState(
+            lane='futures_backfill', next_attempt_at=retry_at
+        )
+
+        work, cursor = select_next_work(states, now)
+
         self.assertIsNone(work)
         self.assertEqual(cursor, 0)
+
+    def test_idle_rotation_advances_and_wraps(self):
+        now = datetime.datetime(2026, 10, 21, 12, 0, tzinfo=EASTERN)
+        states = self._completed_states()
+
+        lanes = []
+        cursor = 0
+        for _ in range(4):
+            work, cursor = select_next_work(states, now, idle_cursor=cursor)
+            lanes.append(work.lane)
+
+        self.assertEqual(
+            lanes,
+            [
+                'stock_prehistory',
+                'futures_backfill',
+                'stock_prehistory',
+                'futures_backfill',
+            ],
+        )
 
     def test_idle_runs_between_timed_retries_and_yields_when_retry_due(self):
         now = datetime.datetime(2026, 10, 21, 17, 15, tzinfo=EASTERN)
