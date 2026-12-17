@@ -20,3 +20,17 @@ For changes to collection, storage, or term-structure flows, read `docs/architec
 
 - `config.py` contains environment-specific database and watchlist paths, including databases under `X:/data/ibkr`. Inspect the resolved paths before running a script that writes data. Use a separate test database for development and verification.
 - Scripts that download or maintain history may contact IBKR and write SQLite data. Do not run them as a routine test command. Preserve existing data and avoid changing local tokens, watchlists, database files, or generated output unless the task requires it.
+
+## Agent skills
+
+### Issue tracker
+
+Issues and specs live as local markdown files under `.scratch/<feature>/`. See `docs/agents/issue-tracker.md`.
+
+### Triage labels
+
+Five canonical triage roles using their default label strings. See `docs/agents/triage-labels.md`.
+
+### Domain docs
+
+Single-context layout. See `docs/agents/domain.md`.
