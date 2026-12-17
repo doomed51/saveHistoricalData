@@ -19,6 +19,7 @@ from ib_insync import Index
 
 import config
 import interface_ibkr
+from process_lock import acquire_lock, release_lock
 from interface_ticks import (
     FINDING_COLUMNS,
     SESSION_TABLE,
@@ -673,55 +674,6 @@ def run_repair(ibkr, conn, contract, findings, include_warnings=False,
         'cleanup': cleanup,
         'findings': audit_sessions(conn, start_date, end_date, symbol=symbol),
     }
-
-
-def acquire_lock(path):
-    """Take an exclusive non-blocking OS lock on ``path`` and return its handle.
-
-    The lock is held by the open file handle, not a PID check, so a lock file
-    left behind by a dead process never blocks a later run. Raises
-    ``RuntimeError`` while another live process holds it. The parent directory
-    is created when missing.
-    """
-    directory = os.path.dirname(os.path.abspath(path))
-    os.makedirs(directory, exist_ok=True)
-    handle = open(path, 'a+', encoding='utf-8')
-    try:
-        if os.name == 'nt':
-            import msvcrt
-
-            handle.seek(0)
-            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
-        else:
-            import fcntl
-
-            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError as exc:
-        handle.close()
-        raise RuntimeError(
-            'another SPX tick process holds the lock at %s' % path
-        ) from exc
-    return handle
-
-
-def release_lock(handle, path):
-    """Release a lock from :func:`acquire_lock` and remove its file."""
-    try:
-        if os.name == 'nt':
-            import msvcrt
-
-            handle.seek(0)
-            msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
-        else:
-            import fcntl
-
-            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
-    finally:
-        handle.close()
-        try:
-            os.remove(path)
-        except FileNotFoundError:
-            pass
 
 
 def _table_exists(conn, name):
