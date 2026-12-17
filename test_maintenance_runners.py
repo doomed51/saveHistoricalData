@@ -181,6 +181,26 @@ class TestTickLatest(TickLoggingMixin, unittest.TestCase):
         self.assertIn('start_date', record)
         self.assertIn('end_date', record)
 
+    def test_tick_latest_tolerates_missing_summary(self):
+        with tick_resources(), \
+             patch.object(runners.tick, 'run_daily', return_value=None), \
+             patch.object(runners, '_tick_session_status', return_value='partial'):
+            result = runners.run_tick_latest(NOW)
+
+        self.assertEqual(result.status, 'retry')
+        self.assertEqual(
+            result.error, 'tick session 2026-10-21 is partial'
+        )
+        records = [
+            record
+            for record in self._records()
+            if record['event'] == 'tick.run_completed'
+        ]
+        self.assertEqual(len(records), 1)
+        self.assertEqual(records[0]['command'], 'daily')
+        self.assertEqual(records[0]['processed'], 0)
+        self.assertEqual(records[0]['status_counts'], {})
+
     def test_tick_latest_reports_progress_when_yielded(self):
         should_yield = lambda: True
         with tick_resources(), \
@@ -778,6 +798,28 @@ class TestFuturesWeeklyAndTermStructure(TickLoggingMixin, unittest.TestCase):
 
         self.assertEqual(result.status, 'retry')
         self.assertIn('failed', result.error)
+
+    def test_tick_backfill_does_not_mask_missing_summary(self):
+        resource = MagicMock()
+        resource.__enter__.return_value = (MagicMock(), MagicMock(), MagicMock())
+        resource.__exit__.return_value = False
+        with patch.object(
+            runners.tick, '_write_resources', return_value=resource
+        ), patch.object(runners.tick, 'run_backfill', return_value=None):
+            with self.assertRaises(AttributeError):
+                runners.run_tick_backfill_unit(15.0, NOW)
+
+    def test_tick_backfill_does_not_default_missing_processed_count(self):
+        resource = MagicMock()
+        resource.__enter__.return_value = (MagicMock(), MagicMock(), MagicMock())
+        resource.__exit__.return_value = False
+        with patch.object(
+            runners.tick, '_write_resources', return_value=resource
+        ), patch.object(
+            runners.tick, 'run_backfill', return_value={'stopped_early': False}
+        ):
+            with self.assertRaises(KeyError):
+                runners.run_tick_backfill_unit(15.0, NOW)
 
     def test_tick_backfill_forwards_yield_callback(self):
         should_yield = lambda: False

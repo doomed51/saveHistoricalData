@@ -30,11 +30,10 @@ Public API
 ----------
 
 ``configure(log_path, *logger_names) -> str``
-    Accept one or more component logger names, either as separate arguments
-    or as a single iterable of names. Creates the parent directory of
-    ``log_path`` when missing, closes and removes handlers this module
-    previously installed (leaving unrelated handlers alone), and installs
-    one NDJSON stderr console handler and one
+    Accept one or more component logger names as separate arguments. Creates
+    the parent directory of ``log_path`` when missing, closes and removes
+    handlers this module previously installed (leaving unrelated handlers
+    alone), and installs one NDJSON stderr console handler and one
     ``TimedRotatingFileHandler(log_path, when='midnight', backupCount=30,
     encoding='utf-8')`` on each named logger. Returns the log file path.
 
@@ -181,6 +180,7 @@ _owned_attachments = []
 
 
 def _close_owned_handlers():
+    """Remove and close every handler installed by :func:`configure`."""
     global _owned_attachments
     attachments = _owned_attachments
     _owned_attachments = []
@@ -199,19 +199,14 @@ def _close_owned_handlers():
 
 
 def _normalize_logger_names(logger_names):
-    if len(logger_names) == 1 and not isinstance(logger_names[0], str):
-        try:
-            logger_names = tuple(logger_names[0])
-        except TypeError:
-            logger_names = (logger_names[0],)
+    if not logger_names:
+        raise ValueError('configure() requires at least one logger name')
     names = []
     for name in logger_names:
         if not isinstance(name, str) or not name:
             raise ValueError('logger names must be non-empty strings')
         if name not in names:
             names.append(name)
-    if not names:
-        raise ValueError('configure() requires at least one logger name')
     return names
 
 

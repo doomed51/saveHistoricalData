@@ -857,7 +857,7 @@ def _write_resources(db_path):
                         'tick.disconnect_failed',
                         'IBKR disconnect failed',
                         error_type=type(exc).__name__,
-                        error=str(exc),
+                        error=str(exc) or type(exc).__name__,
                     )
             if conn is not None:
                 conn.close()
@@ -880,14 +880,22 @@ def _severity_counts(findings):
     return counts
 
 
-def _log_run_completed(summary):
+def log_run_completed(summary=None, *, command=None, start_date=None,
+                      end_date=None):
+    """Emit a ``tick.run_completed`` record for a finished tick run.
+
+    Missing summary fields fall back to record defaults. ``command``,
+    ``start_date``, and ``end_date`` fill values the summary does not
+    contain.
+    """
+    summary = summary or {}
     app_logging.info(
         LOGGER_NAME,
         'tick.run_completed',
         'tick run completed',
-        command=summary.get('job'),
-        start_date=summary.get('start_date'),
-        end_date=summary.get('end_date'),
+        command=summary.get('job') if command is None else command,
+        start_date=summary.get('start_date', start_date),
+        end_date=summary.get('end_date', end_date),
         processed=summary.get('processed', 0),
         skipped=summary.get('skipped', 0),
         stopped_early=summary.get('stopped_early', False),
@@ -1060,7 +1068,7 @@ def main(argv=None):
         if args.command == 'daily':
             with _write_resources(args.db_path) as (ibkr, conn, contract):
                 summary = run_daily(ibkr, conn, contract)
-            _log_run_completed(summary)
+            log_run_completed(summary)
             return 0
 
         if args.command == 'backfill':
@@ -1070,7 +1078,7 @@ def main(argv=None):
                     ibkr, conn, contract, start_date, end_date,
                     max_runtime_minutes=args.max_runtime_minutes,
                 )
-            _log_run_completed(summary)
+            log_run_completed(summary)
             return 0
 
         if args.command == 'repair':

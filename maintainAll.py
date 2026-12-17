@@ -3,7 +3,6 @@
 import argparse
 import contextlib
 import datetime
-import logging
 import os
 import signal
 import sqlite3
@@ -405,7 +404,7 @@ class Scheduler:
                 work,
                 completed_at,
                 result.error or 'retry',
-                error_type='retry',
+                error_type=type(result).__name__,
                 duration_ms=duration_ms,
             )
         else:
@@ -415,19 +414,13 @@ class Scheduler:
                 work,
                 completed_at,
                 'unknown lane status: %s' % result.status,
-                error_type='unknown_status',
+                error_type=type(result).__name__,
                 duration_ms=duration_ms,
             )
 
 
 @contextlib.contextmanager
 def _scheduler_logging():
-    loggers = [
-        logging.getLogger(name) for name in _CONFIGURED_LOGGERS
-    ]
-    previous_handlers = {
-        id(logger): list(logger.handlers) for logger in loggers
-    }
     app_logging.configure(
         os.path.join(LOG_DIR, 'maintain_all.log'),
         *_CONFIGURED_LOGGERS,
@@ -435,20 +428,7 @@ def _scheduler_logging():
     try:
         yield
     finally:
-        installed = []
-        for logger in loggers:
-            old_handlers = previous_handlers[id(logger)]
-            for handler in list(logger.handlers):
-                if any(handler is old for old in old_handlers):
-                    continue
-                logger.removeHandler(handler)
-                if not any(handler is seen for seen in installed):
-                    installed.append(handler)
-        for handler in installed:
-            try:
-                handler.close()
-            except Exception:
-                pass
+        app_logging._close_owned_handlers()
 
 
 def _emit_started(command, lane, state_path):
@@ -475,6 +455,22 @@ def _emit_stopped(command, stop_reason, started_at):
         command=command,
         stop_reason=stop_reason,
         uptime_ms=_elapsed_ms(started_at),
+    )
+
+
+def _emit_unexpected_failure(command, exc, started):
+    if started:
+        event = 'scheduler.run_failed'
+        message = 'scheduler run failed'
+    else:
+        event = 'scheduler.startup_failed'
+        message = 'scheduler startup failed'
+    app_logging.error(
+        LOGGER_NAME,
+        event,
+        message,
+        exception=exc,
+        command=command,
     )
 
 
@@ -568,24 +564,12 @@ def main(argv=None):
                     )
                 return 0
             except (RuntimeError, OSError, sqlite3.Error) as exc:
-                app_logging.error(
-                    LOGGER_NAME,
-                    'scheduler.startup_failed',
-                    'scheduler startup failed',
-                    exception=exc,
-                    command=command,
-                )
+                _emit_unexpected_failure(command, exc, started)
                 return 1
     except KeyboardInterrupt:
         return 0
     except (RuntimeError, OSError, sqlite3.Error) as exc:
-        app_logging.error(
-            LOGGER_NAME,
-            'scheduler.startup_failed',
-            'scheduler startup failed',
-            exception=exc,
-            command=command,
-        )
+        _emit_unexpected_failure(command, exc, started)
         return 1
     return 0
 
