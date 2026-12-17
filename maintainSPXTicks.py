@@ -19,6 +19,7 @@ from ib_insync import Index
 
 import config
 import interface_ibkr
+from process_lock import acquire_lock, release_lock
 from interface_ticks import (
     FINDING_COLUMNS,
     SESSION_TABLE,
@@ -308,14 +309,16 @@ def _finalize(conn, state, requests, last_error=None):
 
 
 def collect_session(ibkr, conn, contract, session, force=False, resume=True,
-                    reconnect=interface_ibkr.refreshConnection):
+                    reconnect=interface_ibkr.refreshConnection,
+                    should_yield=None):
     """Collect one session's ticks and return its saved state.
 
     Complete and unavailable sessions are skipped unless ``force`` is set. An
     interrupted ``in_progress`` session resumes from ``last_tick + 1 second``
     when ``resume`` is true. Each page is upserted and checkpointed in its own
     transaction; the cursor advances by the last valid tick, never by the
-    number of inserted rows.
+    number of inserted rows. ``should_yield`` stops before the next request
+    and returns the last checkpointed session state.
     """
     state = get_session(
         conn, session.get('symbol', config.tick_symbol), session['session_date']
@@ -344,8 +347,12 @@ def collect_session(ibkr, conn, contract, session, force=False, resume=True,
     requests = 0
 
     while requests < max_requests:
+        if should_yield is not None and should_yield():
+            return state
         reconnects = 0
         while True:
+            if should_yield is not None and should_yield():
+                return state
             requests += 1
             ticks, errors = request_tick_page(ibkr, contract, cursor)
             outcome = classify_errors(errors)
@@ -441,12 +448,14 @@ def _select_sessions(conn, start_date, end_date, closed_before=None):
     return candidates, skipped
 
 
-def _collect_sessions(ibkr, conn, contract, sessions, deadline=None):
+def _collect_sessions(ibkr, conn, contract, sessions, deadline=None,
+                      should_yield=None):
     """Collect sessions in order, stopping before the next one on expiry.
 
     Returns ``(processed, statuses, stopped_early)``. A ``KeyboardInterrupt``
     during a session stops the run cleanly; the collector's per-page
-    checkpoint leaves that session ``in_progress``.
+    checkpoint leaves that session ``in_progress``. ``should_yield`` stops at
+    the next session or request checkpoint.
     """
     processed = 0
     statuses = []
@@ -456,15 +465,27 @@ def _collect_sessions(ibkr, conn, contract, sessions, deadline=None):
         if deadline is not None and time.monotonic() >= deadline:
             stopped_early = True
             break
+        if should_yield is not None and should_yield():
+            stopped_early = True
+            break
         try:
-            state = collect_session(
-                ibkr, conn, contract, session, force=False, resume=True
-            )
+            if should_yield is None:
+                state = collect_session(
+                    ibkr, conn, contract, session, force=False, resume=True
+                )
+            else:
+                state = collect_session(
+                    ibkr, conn, contract, session, force=False, resume=True,
+                    should_yield=should_yield,
+                )
         except KeyboardInterrupt:
             stopped_early = True
             break
         statuses.append(state['status'])
         processed += 1
+        if should_yield is not None and should_yield():
+            stopped_early = True
+            break
 
     return processed, statuses, stopped_early
 
@@ -486,13 +507,13 @@ def _job_summary(job, start_date, end_date, processed, skipped, statuses,
 
 
 def run_backfill(ibkr, conn, contract, start_date, end_date,
-                 max_runtime_minutes=None):
+                 max_runtime_minutes=None, should_yield=None):
     """Ensure and collect every incomplete session in an inclusive range.
 
     Expected rows are created first without changing existing statuses, then
     incomplete sessions are collected oldest-first. ``complete`` and
     ``unavailable`` sessions are skipped. The run stops before the next session
-    when ``max_runtime_minutes`` is exhausted.
+    when ``max_runtime_minutes`` is exhausted or ``should_yield`` returns true.
 
     The summary is ``job``, ``start_date``, ``end_date``, ``processed``,
     ``skipped``, ``stopped_early``, and ``status_counts`` (one count per
@@ -505,7 +526,7 @@ def run_backfill(ibkr, conn, contract, start_date, end_date,
     ensure_sessions(conn, session_schedule(start_date, end_date))
     sessions, skipped = _select_sessions(conn, start_date, end_date)
     processed, statuses, stopped_early = _collect_sessions(
-        ibkr, conn, contract, sessions, deadline
+        ibkr, conn, contract, sessions, deadline, should_yield=should_yield
     )
     return _job_summary(
         'backfill',
@@ -518,14 +539,15 @@ def run_backfill(ibkr, conn, contract, start_date, end_date,
     )
 
 
-def run_daily(ibkr, conn, contract, now_et=None):
+def run_daily(ibkr, conn, contract, now_et=None, should_yield=None):
     """Collect recently closed incomplete sessions.
 
     Session discovery covers 14 calendar days, while processing covers the
     last 7 calendar days and only sessions whose close has been reached. A
     session that is still open today is skipped; after 16:00 ET the just-closed
     session is included. ``now_et`` is a naive Eastern datetime and defaults to
-    the current Eastern time.
+    the current Eastern time. ``should_yield`` stops at the next session or
+    request checkpoint.
 
     The summary has the same shape as :func:`run_backfill`, with the process
     window as ``start_date`` and ``end_date``.
@@ -552,7 +574,7 @@ def run_daily(ibkr, conn, contract, now_et=None):
         closed_before=moment,
     )
     processed, statuses, stopped_early = _collect_sessions(
-        ibkr, conn, contract, sessions
+        ibkr, conn, contract, sessions, should_yield=should_yield
     )
     return _job_summary(
         'daily',
@@ -675,55 +697,6 @@ def run_repair(ibkr, conn, contract, findings, include_warnings=False,
     }
 
 
-def acquire_lock(path):
-    """Take an exclusive non-blocking OS lock on ``path`` and return its handle.
-
-    The lock is held by the open file handle, not a PID check, so a lock file
-    left behind by a dead process never blocks a later run. Raises
-    ``RuntimeError`` while another live process holds it. The parent directory
-    is created when missing.
-    """
-    directory = os.path.dirname(os.path.abspath(path))
-    os.makedirs(directory, exist_ok=True)
-    handle = open(path, 'a+', encoding='utf-8')
-    try:
-        if os.name == 'nt':
-            import msvcrt
-
-            handle.seek(0)
-            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
-        else:
-            import fcntl
-
-            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError as exc:
-        handle.close()
-        raise RuntimeError(
-            'another SPX tick process holds the lock at %s' % path
-        ) from exc
-    return handle
-
-
-def release_lock(handle, path):
-    """Release a lock from :func:`acquire_lock` and remove its file."""
-    try:
-        if os.name == 'nt':
-            import msvcrt
-
-            handle.seek(0)
-            msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
-        else:
-            import fcntl
-
-            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
-    finally:
-        handle.close()
-        try:
-            os.remove(path)
-        except FileNotFoundError:
-            pass
-
-
 def _table_exists(conn, name):
     return conn.execute(
         "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
@@ -834,17 +807,26 @@ def _latest_completed_session(now_et=None):
     return closed[-1]
 
 
+def default_backfill_range(now_et=None):
+    """Return the default three-year backfill range through the last close."""
+    moment = _now_et() if now_et is None else _et_naive(now_et)
+    today = moment.date()
+    start_date = (
+        pd.Timestamp(today) - pd.DateOffset(years=config.tick_backfill_years)
+    ).date().isoformat()
+    end_date = _latest_completed_session(moment)
+    return start_date, end_date
+
+
 def _resolve_range(args):
     """Return the inclusive ``(start_date, end_date)`` for a CLI command."""
+    if args.start is not None and args.end is not None:
+        return args.start, args.end
+    start_date, end_date = default_backfill_range()
     if args.start is not None:
         start_date = args.start
-    else:
-        today = _now_et().date()
-        start_date = (
-            pd.Timestamp(today)
-            - pd.DateOffset(years=config.tick_backfill_years)
-        ).date().isoformat()
-    end_date = args.end if args.end is not None else _latest_completed_session()
+    if args.end is not None:
+        end_date = args.end
     return start_date, end_date
 
 

@@ -36,6 +36,19 @@ Basic structure:
  - maintainHistoricalData_futures: manages futures data
  - maintainTermStructure: builds term structure tables from locally stored futures contracts
  - maintainSPXTicks: collects SPX index ticks into a separate SQLite database
+ - maintainAll: resident maintenance scheduler for the stock/index, futures, and tick lanes plus idle backfills
+
+Single maintenance process:
+
+```powershell
+..\venv\Scripts\python.exe maintainAll.py
+..\venv\Scripts\python.exe maintainAll.py --status
+..\venv\Scripts\python.exe maintainAll.py --once stock_latest
+```
+
+`maintainAll.py` is the one resident maintenance process and must be the only IBKR historical collector running, because IBKR's historical-data pacing budget is account-wide. It runs tick latest, then stock/index latest, daily after the close (17:00 ET due, first attempt 17:15 ET on completed NYSE sessions), futures weekly after the last session of the week (17:30 ET on the last CMES session of the week; active/unexpired contracts only, then the term-structure rebuild), and uses remaining idle time for stock prehistory, expired-futures backfill, and SPX tick history backfill in bounded 15-minute units. Failures retry after 5, 10, 20, 40, then 60 minutes without advancing success. Ctrl+C stops at the next safe collector checkpoint.
+
+Lane state is persisted in a scheduler SQLite database; set `config.dbname_scheduler_state` in `config.py` to override the default `X:/data/ibkr/maintenance_state.db`, or pass `--state-db PATH`. `--status` is read-only and takes neither the process lock nor an IBKR connection. Existing scripts remain runnable for manual one-off work. Starting the scheduler at logon through Windows Task Scheduler is optional, not part of the process itself.
 
 Futures configuration notes:
 - `config.exchange_mapping` is the source of truth for futures exchange resolution.

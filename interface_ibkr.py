@@ -95,6 +95,22 @@ def _is_connection_error(exc):
 def _addspace(myStr): 
     return re.sub("[A-Za-z]+", lambda elm: " "+elm[0],myStr )
 
+def connect_or_raise(clientId=10, host='127.0.0.1', port=7496):
+    """Connect to IBKR and raise ``ConnectionError`` instead of exiting."""
+    client = None
+    try:
+        client = IB()
+        client.connect(host, port, clientId=clientId)
+    except Exception as exc:
+        if client is not None:
+            try:
+                client.disconnect()
+            except Exception:
+                pass
+        raise ConnectionError('Could not connect with IBKR') from exc
+    return client
+
+
 def setupConnection(clientId=10):
     """
     Setup connection to ibkr
@@ -105,8 +121,7 @@ def setupConnection(clientId=10):
     ## connect with IBKR
     try:
         print('%s: [yellow]Connecting with IBKR...[/yellow]'%(datetime.datetime.now().strftime('%H:%M:%S')))
-        ibkr = IB() 
-        ibkr.connect('127.0.0.1', 7496, clientId=clientId)
+        ibkr = connect_or_raise(clientId=clientId)
         print('%s: [green]  Success![/green]'%(datetime.datetime.now().strftime('%H:%M:%S')))
     except Exception as e:
         print('[red]  Could not connect with IBKR![/red]\n')

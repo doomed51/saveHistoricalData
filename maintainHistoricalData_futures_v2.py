@@ -114,22 +114,26 @@ def _list_contracts_for_symbol(ib, symbol, lookahead_months=LOOKAHEAD_MONTHS):
     return details_df[['symbol', 'expiry', 'contract']]
 
 
-def _list_all_target_contracts(ib):
+def _list_all_target_contracts(ib, should_yield=None):
     watchlist = _getWatchlist(config.watchlist_futures)
     all_contracts = []
+    interrupted = False
 
     for symbol in watchlist['symbol'].tolist():
+        if should_yield is not None and should_yield():
+            interrupted = True
+            break
         one_symbol_contracts = _list_contracts_for_symbol(ib, symbol)
         if not one_symbol_contracts.empty:
             all_contracts.append(one_symbol_contracts)
 
     if not all_contracts:
-        return pd.DataFrame(columns=['symbol', 'expiry', 'contract'])
+        return pd.DataFrame(columns=['symbol', 'expiry', 'contract']), interrupted
 
     contracts = pd.concat(all_contracts, ignore_index=True)
     contracts['expiry_dt'] = contracts['expiry'].apply(_parse_expiry_to_datetime)
     contracts = contracts.sort_values(['expiry_dt', 'symbol']).reset_index(drop=True)
-    return contracts[['symbol', 'expiry', 'contract']]
+    return contracts[['symbol', 'expiry', 'contract']], interrupted
 
 
 def _safe_get_table_bounds(conn, tablename):
@@ -173,14 +177,14 @@ def _upsert_progress_row(conn, symbol, expiry, interval, status, earliest_timest
     db.upsert_progress_tracker_row(conn, payload, PROGRESS_TABLE)
 
 
-def _initialize_progress_tracker(conn, ib):
+def _initialize_progress_tracker(conn, ib, should_yield=None):
     db.create_progress_tracker_table(conn, PROGRESS_TABLE)
+    if should_yield is not None and should_yield():
+        return True
 
-    contracts = _list_all_target_contracts(ib)
-
-    if contracts.empty:
-        return
-    
+    contracts, interrupted = _list_all_target_contracts(
+        ib, should_yield=should_yield
+    )
     existing_tracker = db.get_progress_tracker(conn, PROGRESS_TABLE)
 
 
@@ -228,6 +232,52 @@ def _initialize_progress_tracker(conn, ib):
                     earliest_timestamp=None,
                     last_fetched_end_date=max_date,
                 )
+    if not contracts.empty:
+        for interval in TRACKED_INTERVALS:
+            for row in contracts.itertuples(index=False):
+                if should_yield is not None and should_yield():
+                    return True
+                symbol = row.symbol
+                expiry = str(row.expiry)
+                tablename = '%s_%s_%s' % (symbol, expiry, interval.replace(' ', ''))
+
+                if not existing_tracker.empty and tablename in existing_tracker['tablename'].values:
+                    continue
+
+                _, max_date = _safe_get_table_bounds(conn, tablename)
+                target_end_date = _get_target_end_date(expiry)
+
+                if max_date is None or pd.isna(max_date):
+                    _upsert_progress_row(
+                        conn,
+                        symbol=symbol,
+                        expiry=expiry,
+                        interval=interval,
+                        status='not_started',
+                        earliest_timestamp=None,
+                        last_fetched_end_date=None,
+                    )
+                elif max_date >= target_end_date:
+                    _upsert_progress_row(
+                        conn,
+                        symbol=symbol,
+                        expiry=expiry,
+                        interval=interval,
+                        status='gap_fill_in_progress',
+                        earliest_timestamp=None,
+                        last_fetched_end_date=max_date,
+                    )
+                else:
+                    _upsert_progress_row(
+                        conn,
+                        symbol=symbol,
+                        expiry=expiry,
+                        interval=interval,
+                        status='forward_fetch_in_progress',
+                        earliest_timestamp=None,
+                        last_fetched_end_date=max_date,
+                    )
+    return interrupted
 
 
 def _set_active_contracts_in_progress_tracker(conn, ib): 
@@ -258,7 +308,28 @@ def _set_active_contracts_in_progress_tracker(conn, ib):
             )
 
 
-def _get_work_queue(conn, interval):
+def prepare(conn, ib, should_yield=None):
+    if should_yield is None:
+        interrupted = _initialize_progress_tracker(conn, ib)
+    else:
+        interrupted = _initialize_progress_tracker(
+            conn, ib, should_yield=should_yield
+        )
+    if interrupted is True:
+        return True
+    _set_active_contracts_in_progress_tracker(conn, ib)
+    return False
+
+
+def prepare_backfill(conn, ib, should_yield=None):
+    if should_yield is None:
+        return _initialize_progress_tracker(conn, ib)
+    return _initialize_progress_tracker(
+        conn, ib, should_yield=should_yield
+    )
+
+
+def _get_work_queue(conn, interval, active_only=None):
     tracker = db.get_progress_tracker(conn, PROGRESS_TABLE)
     if tracker.empty:
         return tracker
@@ -266,12 +337,32 @@ def _get_work_queue(conn, interval):
     tracker = tracker.loc[(tracker['interval'] == interval) & (tracker['status'] != 'complete')].copy()
     
     tracker['expiry_dt'] = tracker['expiry'].apply(_parse_expiry_to_datetime)
+    if active_only is not None:
+        today = pd.Timestamp.now().normalize()
+        if active_only:
+            tracker = tracker.loc[tracker['expiry_dt'] >= today]
+        else:
+            tracker = tracker.loc[tracker['expiry_dt'] < today]
     tracker = tracker.sort_values(['expiry_dt', 'symbol']).reset_index(drop=True)
 
     return tracker
 
 
-def _forward_fetch_contract(conn, ib, row):
+def is_complete(conn, active_only=None):
+    for interval in TRACKED_INTERVALS:
+        if not _get_work_queue(conn, interval, active_only=active_only).empty:
+            return False
+    return True
+
+
+def _yield_requested(should_yield):
+    return should_yield is not None and should_yield()
+
+
+def _forward_fetch_contract(conn, ib, row, should_yield=None):
+    if _yield_requested(should_yield):
+        return 0, True
+
     symbol = row['symbol']
     expiry = str(row['expiry'])
     interval = row['interval']
@@ -298,7 +389,7 @@ def _forward_fetch_contract(conn, ib, row):
 
     if pd.isna(earliest_ts):
         print("Unable to determine earliest timestamp for %s. Skipping forward fetch." % tablename)
-        return 0
+        return 0, False
 
     cursor = pd.to_datetime(row['last_fetched_end_date'], errors='coerce')
     if pd.isna(cursor):
@@ -308,6 +399,8 @@ def _forward_fetch_contract(conn, ib, row):
     call_count = 0
 
     while cursor < target_end_date:
+        if _yield_requested(should_yield):
+            return call_count, True
         next_end = min(cursor + pd.Timedelta(days=chunk_days), target_end_date)
         if next_end <= cursor:
             break
@@ -357,10 +450,10 @@ def _forward_fetch_contract(conn, ib, row):
         },
         PROGRESS_TABLE,
     )
-    return call_count
+    return call_count, False
 
 
-def _verify_and_fill_gaps(conn, ib, row, date_of_last_gap_date_polled):
+def _verify_and_fill_gaps(conn, ib, row, date_of_last_gap_date_polled, should_yield=None):
     symbol = row['symbol']
     expiry = str(row['expiry'])
     interval = row['interval']
@@ -371,6 +464,8 @@ def _verify_and_fill_gaps(conn, ib, row, date_of_last_gap_date_polled):
 
     call_count = 0
     while True:
+        if _yield_requested(should_yield):
+            return call_count, True
         gap_date = find_next_gap_date_in_table(
             conn,
             tablename,
@@ -392,7 +487,7 @@ def _verify_and_fill_gaps(conn, ib, row, date_of_last_gap_date_polled):
                 },
                 PROGRESS_TABLE,
             )
-            return call_count
+            return call_count, False
 
         bars = ibkr.getBars_futures(
             ib,
@@ -430,86 +525,96 @@ def _verify_and_fill_gaps(conn, ib, row, date_of_last_gap_date_polled):
         # time.sleep(DEFAULT_SLEEP_SECONDS)
 
 
+def _last_gap_date_polled(conn, tablename):
+    try:
+        gap_metadata = db.getTable(conn, GAP_DATES_TABLE)
+    except Exception:
+        return None
+    if gap_metadata is None or gap_metadata.empty:
+        return None
+    if 'tablename' not in gap_metadata.columns or 'date_of_last_gap_date_polled' not in gap_metadata.columns:
+        return None
+    matching = gap_metadata.loc[gap_metadata['tablename'] == tablename]
+    if matching.empty:
+        return None
+    value = matching['date_of_last_gap_date_polled'].iloc[0]
+    if pd.isna(value):
+        return None
+    value = pd.to_datetime(value, errors='coerce')
+    if pd.isna(value):
+        return None
+    return value
+
+
+def run_work_unit(conn, ib, active_only=None, should_yield=None):
+    five_mins_ago = pd.Timestamp.now() - pd.Timedelta(minutes=5)
+
+    for interval in TRACKED_INTERVALS:
+        queue = _get_work_queue(conn, interval, active_only=active_only)
+        if queue.empty:
+            continue
+
+        queue = queue.loc[queue['updated_at'] < five_mins_ago].reset_index(drop=True)
+        if queue.empty:
+            continue
+
+        row = queue.iloc[0]
+        tablename = row['tablename']
+        status = row['status']
+
+        if status in ['not_started', 'forward_fetch_in_progress', 'active']:
+            phase = 'forward'
+            api_calls, interrupted = _forward_fetch_contract(
+                conn, ib, row, should_yield=should_yield,
+            )
+        elif status == 'gap_fill_in_progress':
+            phase = 'gap'
+            date_of_last_gap_date_polled = _last_gap_date_polled(conn, tablename)
+            api_calls, interrupted = _verify_and_fill_gaps(
+                conn, ib, row, date_of_last_gap_date_polled,
+                should_yield=should_yield,
+            )
+        else:
+            continue
+
+        return {
+            'did_work': True,
+            'interrupted': interrupted,
+            'tablename': tablename,
+            'phase': phase,
+            'api_calls': api_calls,
+        }
+
+    return {
+        'did_work': False,
+        'interrupted': False,
+        'tablename': None,
+        'phase': None,
+        'api_calls': 0,
+    }
+
+
 def main():
     ib = ibkr.setupConnection()
-    # ib.disconnect() 
-
-    # if (hasattr(ib, "isConnected") and not ib.isConnected()):
-    #     print("disconnected!")
-    #     ibkr._exit_if_disconnected(ib, "initial connection")
-    #     # ib.disconnect() 
-    #     # SystemExit(1)
-    # else:
-    #     print("connected!")
-    #     exit() 
-
     if ib is None:
         raise RuntimeError('Unable to connect to IBKR.')
 
     api_calls_since_refresh = 0
 
     with db.sqlite_connection(DB_NAME_FUTURES) as conn:
-        _initialize_progress_tracker(conn, ib)
-        _set_active_contracts_in_progress_tracker(conn, ib)
-        
-        # get gaps metadata 
-        gap_metadata = db.getTable(conn, GAP_DATES_TABLE)
-        gap_metadata['date_of_last_gap_date_polled'] = pd.to_datetime(gap_metadata['date_of_last_gap_date_polled'], errors='coerce')
+        prepare(conn, ib)
 
-        for interval in TRACKED_INTERVALS:
-        # for interval in ['1 min']:
-            print('%s: [yellow]Starting interval pass: %s[/yellow]' % (datetime.now().strftime('%H:%M:%S'), interval))
-            
-            while True:
-                queue = _get_work_queue(conn, interval)
-                
-                # remove rows updated within the last 5 mins to avoid potential race conditions
-                five_mins_ago = pd.Timestamp.now() - pd.Timedelta(minutes=5)
-                queue = queue.loc[queue['updated_at'] < five_mins_ago].reset_index(drop=True)
-                
-                if queue.empty:
-                    break
+        while True:
+            result = run_work_unit(conn, ib, active_only=None)
+            if not result['did_work']:
+                break
 
-                row = queue.iloc[0]
-                print(
-                    '%s: [yellow]Processing %s %s %s[/yellow]' % (
-                        datetime.now().strftime('%H:%M:%S'),
-                        row['symbol'],
-                        row['expiry'],
-                        row['interval'],
-                    )
-                )
-
-
-                ################## FORWARD FETCH
-                if row['status'] in ['not_started', 'forward_fetch_in_progress', 'active']:
-                    print('%s: [yellow]============================== Starting forward fetch for %s %s %s ==============================[/yellow]' % (datetime.now().strftime('%H:%M:%S'), row['symbol'], row['expiry'], row['interval']))
-                    api_calls_since_refresh += _forward_fetch_contract(conn, ib, row)
-
-                refreshed_row = _get_work_queue(conn, interval)
-                if not refreshed_row.empty:
-                    refreshed_row = refreshed_row.loc[
-                        refreshed_row['tablename'] == row['tablename']
-                    ]
-                
-
-                ################## GAP FILL 
-                if not refreshed_row.empty and refreshed_row.iloc[0]['status'] == 'gap_fill_in_progress':
-                    print('%s: [yellow]============================== Starting gap fill for %s %s %s ==============================[/yellow]' % (datetime.now().strftime('%H:%M:%S'), refreshed_row.iloc[0]['symbol'], refreshed_row.iloc[0]['expiry'], refreshed_row.iloc[0]['interval']))
-
-
-                    date_of_last_gap_date_polled = gap_metadata.loc[
-                        (gap_metadata['tablename'] == refreshed_row.iloc[0]['tablename'])]['date_of_last_gap_date_polled'].iloc[0] if not gap_metadata.loc[
-                        (gap_metadata['tablename'] == refreshed_row.iloc[0]['tablename'])]['date_of_last_gap_date_polled'].empty else None
-
-
-                    api_calls_since_refresh += _verify_and_fill_gaps(conn, ib, refreshed_row.iloc[0], date_of_last_gap_date_polled)
-
-                max_calls = int(getattr(config, 'ibkr_max_consecutive_calls', 50))
-                if api_calls_since_refresh >= max_calls:
-                    print('%s: [yellow]Refreshing IBKR connection[/yellow]' % datetime.now().strftime('%H:%M:%S'))
-                    ib = ibkr.refreshConnection(ib)
-                    api_calls_since_refresh = 0
+            api_calls_since_refresh += result.get('api_calls', 0)
+            max_calls = int(getattr(config, 'ibkr_max_consecutive_calls', 50))
+            if api_calls_since_refresh >= max_calls:
+                print('%s: [yellow]Refreshing IBKR connection[/yellow]' % datetime.now().strftime('%H:%M:%S'))
+                ib = ibkr.refreshConnection(ib)
+                api_calls_since_refresh = 0
 
     print('%s: [green]Completed futures v2 maintenance run.[/green]' % datetime.now().strftime('%H:%M:%S'))
 

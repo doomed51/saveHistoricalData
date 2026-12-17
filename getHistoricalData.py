@@ -277,7 +277,7 @@ inputs:
         to keep track of. existing records will be kept up to date by default) 
     updateThresholdDays.int -> only updates records that are older than this number of days
 """
-def updateRecords(updateThresholdDays = 1):
+def updateRecords(updateThresholdDays = 1, ibkr=None, should_yield=None):
 
     #### check for new tickers 
     # read in tickerlist.txt
@@ -292,7 +292,9 @@ def updateRecords(updateThresholdDays = 1):
     with db.sqlite_connection(_dbName_index) as conn:
         # records = db.getRecords(conn)
         records = db.getRecords(conn)
-    
+
+    symbolsWithOutdatedData = pd.DataFrame()
+    newlyAddedSymbols = pd.DataFrame()
     if not records.empty: ## if database contains some records, check if any need to be updated
         symbolsWithOutdatedData = records.loc[records['daysSinceLastUpdate'] >= updateThresholdDays]
         newlyAddedSymbols = symbolList[~symbolList['symbol'].isin(records['symbol'])]
@@ -303,17 +305,27 @@ def updateRecords(updateThresholdDays = 1):
 
     
     if (not symbolsWithOutdatedData.empty or not newlyAddedSymbols.empty):
-        try:
-            ibkr = ib.setupConnection()
-        except:
-            print('[red] Could not connect to IBKR[/red]')
-            return
+        owns_connection = ibkr is None
+        if owns_connection:
+            try:
+                ibkr = ib.setupConnection()
+            except:
+                print('[red] Could not connect to IBKR[/red]')
+                return
         
-        # update history in local DB 
-        updateRecordHistory(ibkr, records, symbolsWithOutdatedData, newlyAddedSymbols)
+        # update history in local DB; a supplied connection is managed by its owner
+        updateRecordHistory(
+            ibkr,
+            records,
+            symbolsWithOutdatedData,
+            newlyAddedSymbols,
+            refresh_connection=owns_connection,
+            should_yield=should_yield,
+        )
 
-        # disconnect from ibkr
-        if ibkr: ibkr.disconnect()
+        # disconnect from ibkr only when this call owns the connection
+        if owns_connection and ibkr:
+            ibkr.disconnect()
         
         # get updated records from db 
         # with db.sqlite_connection(_dbName_index) as conn:
@@ -322,14 +334,21 @@ def updateRecords(updateThresholdDays = 1):
         # updatedRecords['numYearsOfHistory'] = updatedRecords.apply(lambda x: _countWorkdays(pd.to_datetime(x['firstRecordDate']), pd.to_datetime(x['lastUpdateDate']))/260, axis=1)
         # updatedRecords.drop(columns=['firstRecordDate', 'name'], inplace=True)
 
-def updateRecordHistory(ibkr, records, symbolsWithOutdatedData= pd.DataFrame(), newlyAddedIndices  = pd.DataFrame()):
+def updateRecordHistory(ibkr, records, symbolsWithOutdatedData= pd.DataFrame(), newlyAddedIndices  = pd.DataFrame(), refresh_connection=True, should_yield=None):
     """
     Updates record history handling the following scenarios:
         1. New symbols added to tickerlist.csv
         2. Existing symbols in tickerlist.csv that have not been updated in a while
         3. Existing symbols in tickerlist.csv that have missing intervals
-    
+    ``refresh_connection`` controls periodic reconnects (disable for a connection
+    owned by another caller). ``should_yield`` stops at a safe boundary before
+    issuing another request when it returns true.
     """
+    def yield_requested():
+        return should_yield is not None and should_yield()
+
+    if yield_requested():
+        return
     print('%s: Updating record history...'%(datetime.datetime.now().strftime("%H:%M:%S")))
 
     # prioritize symbols 
@@ -360,6 +379,8 @@ def updateRecordHistory(ibkr, records, symbolsWithOutdatedData= pd.DataFrame(), 
         print('\n[blue]%s New symbols found in watchlist[/blue], adding to db...'%(newlyAddedIndices['symbol'].count()))
 
         for newIndex in newlyAddedIndices['symbol']:
+            if yield_requested():
+                return
             # set type 
             if classify_symbol(newIndex) == 'index':
                 type = 'index'
@@ -373,6 +394,8 @@ def updateRecordHistory(ibkr, records, symbolsWithOutdatedData= pd.DataFrame(), 
 
             ## add records for each tracked interval 
             for _intvl in intervals_index:
+                if yield_requested():
+                    return
                 
                 ## set lookback based on interval
                 if ( _intvl in ['5 mins', '15 mins']):
@@ -426,6 +449,8 @@ def updateRecordHistory(ibkr, records, symbolsWithOutdatedData= pd.DataFrame(), 
         # count persists across all intervals/symbols so refreshConnection cadence is unaffected
         count = 1
         for interval in ordered_intervals:
+            if yield_requested():
+                return
             interval_group = symbolsWithOutdatedData.loc[symbolsWithOutdatedData['interval'] == interval]
 
             # high-priority symbols updated first within this interval
@@ -436,6 +461,8 @@ def updateRecordHistory(ibkr, records, symbolsWithOutdatedData= pd.DataFrame(), 
             # Iterate through records with missing data and update the local 
             # database with the latest available data from ibkr
             for index, row in interval_group.iterrows():
+                if yield_requested():
+                    return
                 # choose max lookback per interval
                 if interval in ['1 min', '5 mins', '15 mins']:
                     max_lb_days = 15
@@ -464,8 +491,10 @@ def updateRecordHistory(ibkr, records, symbolsWithOutdatedData= pd.DataFrame(), 
                     continue 
 
                 while remaining > 0:
-                # refresh connection every N calls
-                    if count % config.ibkr_max_consecutive_calls == 0:
+                    if yield_requested():
+                        return
+                    # refresh connection every N calls when this call owns it
+                    if refresh_connection and count % config.ibkr_max_consecutive_calls == 0:
                         ibkr = ib.refreshConnection(ibkr)
 
                     chunk_days = min(max_lb_days, remaining)
@@ -522,6 +551,8 @@ def updateRecordHistory(ibkr, records, symbolsWithOutdatedData= pd.DataFrame(), 
     if len(missingIntervals) > 0: 
         print('%s: [yellow]Some records have missing intervals, updating...[/yellow]'%(datetime.datetime.now().strftime("%H:%M:%S")))
         for item in missingIntervals:
+            if yield_requested():
+                return
             [_tkr, _intvl] = item.split('-')
             if ( _intvl in ['5 mins', '15 mins']):
                 history = ib.getBars(ibkr, symbol=_tkr,lookback='100 D', interval=_intvl )
@@ -583,7 +614,7 @@ def getMissingIntervals(records, type = 'stock'):
     ## return the missing symbol-interval combos
     return missingCombos
 
-def updatePreHistoricData(ibkr, should_yield=None):
+def updatePreHistoricData(ibkr, should_yield=None, refresh_connection=True):
     """
     Updates a chunk of pre-histric data for existing records  
     __
@@ -592,6 +623,8 @@ def updatePreHistoricData(ibkr, should_yield=None):
     1. Select records with numMissingBusinessDays > 5
     2. Get history from ibkr
     3. Save history to db
+    ``refresh_connection`` disables periodic reconnects for a supplied
+    connection owned by another caller.
     """
     print('%s: [yellow]Updating pre-history...\n[/yellow]'%(datetime.datetime.now().strftime("%H:%M:%S")))
     print('[green]----------------------------------------[/green]')
@@ -645,7 +678,7 @@ def updatePreHistoricData(ibkr, should_yield=None):
 
     # Process one symbol at a time; 
     # exhaust all intervals before moving to the next symbol
-    for symbol, symbol_rows in lookupTable.groupby('symbol', sort=True):
+    for symbol, symbol_rows in lookupTable.groupby('symbol', sort=False):
         if should_yield and should_yield():
             return True
         if symbol not in symbol_earliest_ts_cache:
@@ -714,7 +747,7 @@ def updatePreHistoricData(ibkr, should_yield=None):
                 if lookback_days <= 0:
                     break
 
-                if ibkr_call_count and ibkr_call_count % max_consecutive_calls == 0:
+                if refresh_connection and ibkr_call_count and ibkr_call_count % max_consecutive_calls == 0:
                     ibkr = ib.refreshConnection(ibkr)
 
                 try:

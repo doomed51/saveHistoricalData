@@ -88,7 +88,10 @@ class RecordingCollector:
         self.probe = probe
         self.calls = []
 
-    def __call__(self, ibkr, conn, contract, session, force=False, resume=True):
+    def __call__(
+        self, ibkr, conn, contract, session, force=False, resume=True,
+        should_yield=None,
+    ):
         self.calls.append(
             {
                 'session_date': session['session_date'],
@@ -124,9 +127,11 @@ class JobsTestCase(unittest.TestCase):
                 object(), self.conn, object(), start_date, end_date, **kwargs
             )
 
-    def _run_daily(self, collector, now_et):
+    def _run_daily(self, collector, now_et, **kwargs):
         with patch.object(maintainSPXTicks, 'collect_session', collector):
-            return run_daily(object(), self.conn, object(), now_et=now_et)
+            return run_daily(
+                object(), self.conn, object(), now_et=now_et, **kwargs
+            )
 
 
 class TestRunBackfill(JobsTestCase):
@@ -226,6 +231,17 @@ class TestRunBackfill(JobsTestCase):
             self.assertEqual(
                 get_session(self.conn, SYMBOL, session_date), state
             )
+
+    def test_should_yield_stops_before_the_first_session(self):
+        collector = RecordingCollector()
+        summary = self._run_backfill(
+            collector, '2026-11-16', '2026-11-20',
+            should_yield=lambda: True,
+        )
+
+        self.assertEqual(collector.calls, [])
+        self.assertEqual(summary['processed'], 0)
+        self.assertTrue(summary['stopped_early'])
 
     def test_zero_runtime_stops_before_the_first_session(self):
         start_date = '2026-11-16'
@@ -520,6 +536,17 @@ class TestRunDaily(JobsTestCase):
             state = get_session(self.conn, SYMBOL, session_date)
             self.assertEqual(state['status'], 'pending')
             self.assertNotIn(session_date, collector.collected_dates)
+
+    def test_should_yield_stops_daily_before_the_first_session(self):
+        collector = RecordingCollector()
+        summary = self._run_daily(
+            collector, datetime.datetime(2026, 11, 20, 17, 0),
+            should_yield=lambda: True,
+        )
+
+        self.assertEqual(collector.calls, [])
+        self.assertEqual(summary['processed'], 0)
+        self.assertTrue(summary['stopped_early'])
 
     def test_after_close_includes_the_just_closed_session(self):
         now_et = datetime.datetime(2026, 11, 18, 16, 30)
