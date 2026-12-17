@@ -288,7 +288,14 @@ def is_complete(conn, active_only=None):
     return True
 
 
+def _yield_requested(should_yield):
+    return should_yield is not None and should_yield()
+
+
 def _forward_fetch_contract(conn, ib, row, should_yield=None):
+    if _yield_requested(should_yield):
+        return 0, True
+
     symbol = row['symbol']
     expiry = str(row['expiry'])
     interval = row['interval']
@@ -325,7 +332,7 @@ def _forward_fetch_contract(conn, ib, row, should_yield=None):
     call_count = 0
 
     while cursor < target_end_date:
-        if should_yield is not None and should_yield():
+        if _yield_requested(should_yield):
             return call_count, True
         next_end = min(cursor + pd.Timedelta(days=chunk_days), target_end_date)
         if next_end <= cursor:
@@ -390,7 +397,7 @@ def _verify_and_fill_gaps(conn, ib, row, date_of_last_gap_date_polled, should_yi
 
     call_count = 0
     while True:
-        if should_yield is not None and should_yield():
+        if _yield_requested(should_yield):
             return call_count, True
         gap_date = find_next_gap_date_in_table(
             conn,
@@ -489,30 +496,27 @@ def run_work_unit(conn, ib, active_only=None, should_yield=None):
         status = row['status']
 
         if status in ['not_started', 'forward_fetch_in_progress', 'active']:
+            phase = 'forward'
             api_calls, interrupted = _forward_fetch_contract(
                 conn, ib, row, should_yield=should_yield,
             )
-            return {
-                'did_work': True,
-                'interrupted': interrupted,
-                'tablename': tablename,
-                'phase': 'forward',
-                'api_calls': api_calls,
-            }
-
-        if status == 'gap_fill_in_progress':
+        elif status == 'gap_fill_in_progress':
+            phase = 'gap'
             date_of_last_gap_date_polled = _last_gap_date_polled(conn, tablename)
             api_calls, interrupted = _verify_and_fill_gaps(
                 conn, ib, row, date_of_last_gap_date_polled,
                 should_yield=should_yield,
             )
-            return {
-                'did_work': True,
-                'interrupted': interrupted,
-                'tablename': tablename,
-                'phase': 'gap',
-                'api_calls': api_calls,
-            }
+        else:
+            continue
+
+        return {
+            'did_work': True,
+            'interrupted': interrupted,
+            'tablename': tablename,
+            'phase': phase,
+            'api_calls': api_calls,
+        }
 
     return {
         'did_work': False,

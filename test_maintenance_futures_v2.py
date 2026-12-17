@@ -129,7 +129,7 @@ class TestQueuePartition(FuturesV2TestCase):
 
 
 class TestYieldHooks(FuturesV2TestCase):
-    def test_forward_fetch_returns_interrupted_at_a_chunk_boundary(self):
+    def test_forward_fetch_yields_before_earliest_timestamp_request(self):
         self.insert_row(
             'ES_209912_1day', 'ES', '209912', '1 day', 'not_started',
             target_end_date=pd.Timestamp('2026-10-31'),
@@ -139,10 +139,8 @@ class TestYieldHooks(FuturesV2TestCase):
             target_end_date=pd.Timestamp('2026-10-31'),
         )
 
-        with patch.object(
-            v2.ibkr, 'getEarliestTimeStamp',
-            return_value=pd.Timestamp('2020-01-01'),
-        ), patch.object(v2.ibkr, 'getBars_futures') as bars, \
+        with patch.object(v2.ibkr, 'getEarliestTimeStamp') as earliest, \
+             patch.object(v2.ibkr, 'getBars_futures') as bars, \
              patch.object(v2.db, 'saveHistoryToDB'):
             calls, interrupted = v2._forward_fetch_contract(
                 self.conn, MagicMock(), row, should_yield=lambda: True,
@@ -150,10 +148,46 @@ class TestYieldHooks(FuturesV2TestCase):
 
         self.assertEqual(calls, 0)
         self.assertTrue(interrupted)
+        earliest.assert_not_called()
         bars.assert_not_called()
         saved = self.tracker_row('ES_209912_1day')
-        self.assertEqual(saved['status'], 'forward_fetch_in_progress')
+        self.assertEqual(saved['status'], 'not_started')
+        self.assertTrue(pd.isna(saved['earliest_timestamp']))
         self.assertTrue(pd.isna(saved['last_fetched_end_date']))
+
+    def test_forward_fetch_returns_interrupted_at_a_chunk_boundary(self):
+        self.insert_row(
+            'ES_209912_1min', 'ES', '209912', '1 min', 'forward_fetch_in_progress',
+            earliest_timestamp=pd.Timestamp('2020-01-01'),
+            last_fetched_end_date=pd.Timestamp('2026-10-01'),
+            target_end_date=pd.Timestamp('2026-10-12'),
+        )
+        row = self.row_for(
+            'ES_209912_1min', interval='1 min', status='forward_fetch_in_progress',
+            earliest_timestamp=pd.Timestamp('2020-01-01'),
+            last_fetched_end_date=pd.Timestamp('2026-10-01'),
+            target_end_date=pd.Timestamp('2026-10-12'),
+        )
+        decisions = iter([False, False, True])
+
+        with patch.object(
+            v2.ibkr, 'getBars_futures', return_value=pd.DataFrame(),
+        ) as bars, patch.object(v2.db, 'saveHistoryToDB'), \
+             patch.object(v2.time, 'sleep'):
+            calls, interrupted = v2._forward_fetch_contract(
+                self.conn, MagicMock(), row,
+                should_yield=lambda: next(decisions),
+            )
+
+        self.assertEqual(calls, 1)
+        self.assertTrue(interrupted)
+        bars.assert_called_once()
+        saved = self.tracker_row('ES_209912_1min')
+        self.assertEqual(saved['status'], 'forward_fetch_in_progress')
+        self.assertEqual(
+            pd.Timestamp(saved['last_fetched_end_date']),
+            pd.Timestamp('2026-10-06'),
+        )
 
     def test_forward_fetch_completes_a_chunk_and_reports_not_interrupted(self):
         self.insert_row(

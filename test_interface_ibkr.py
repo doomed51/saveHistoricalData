@@ -33,10 +33,20 @@ class TestConnectOrRaise(unittest.TestCase):
         with self.assertRaises(ConnectionError):
             interface_ibkr.connect_or_raise()
 
+    @patch.object(interface_ibkr, 'IB', side_effect=RuntimeError('ctor'))
+    def test_constructor_failure_raises_connection_error(self, ib_cls):
+        with self.assertRaises(ConnectionError):
+            interface_ibkr.connect_or_raise()
+
     @patch.object(interface_ibkr, 'connect_or_raise')
     def test_setup_connection_still_exits_on_failure(self, connect):
         connect.side_effect = ConnectionError('down')
 
+        with self.assertRaises(SystemExit):
+            interface_ibkr.setupConnection()
+
+    @patch.object(interface_ibkr, 'IB', side_effect=RuntimeError('ctor'))
+    def test_setup_connection_exits_when_constructor_fails(self, ib_cls):
         with self.assertRaises(SystemExit):
             interface_ibkr.setupConnection()
 

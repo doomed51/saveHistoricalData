@@ -12,6 +12,7 @@ flowchart LR
     C --> F
     C --> T["Term structure<br/>maintainTermStructure.py"]
     C --> X["SPX tick maintenance<br/>maintainSPXTicks.py"]
+    X --> P["Shared single-instance lock<br/>process_lock.py"]
 
     E --> I["interface_ibkr.py"]
     F --> I
@@ -40,8 +41,8 @@ flowchart LR
 ### Collection and storage
 
 - **Equities and indexes:** [`getHistoricalData.py`](../getHistoricalData.py) reads the ticker watchlist, compares it with SQLite metadata, and fetches new or stale history. It also has a backward history pass. On an NYSE trading day, a running pass yields after its current saved IBKR request when 5:15 p.m. New York time is reached, refreshes current records once, and resumes from persisted progress. It uses [`interface_localDB.py`](../interface_localDB.py) for database access.
-- **Futures:** [`maintainHistoricalData_futures.py`](../maintainHistoricalData_futures.py) handles contract discovery, history updates, and gap work. [`maintainHistoricalData_futures_v2.py`](../maintainHistoricalData_futures_v2.py) is another maintenance entry point; it queues work by contract and interval and records progress in `00-progress_tracker`.
-- **IBKR access:** [`interface_ibkr.py`](../interface_ibkr.py) connects to local TWS, constructs stock, index, and futures requests, retrieves historical bars, and paces requests.
+- **Futures:** [`maintainHistoricalData_futures.py`](../maintainHistoricalData_futures.py) handles contract discovery, history updates, and gap work. [`maintainHistoricalData_futures_v2.py`](../maintainHistoricalData_futures_v2.py) is another maintenance entry point; it queues work by contract and interval and records progress in `00-progress_tracker`. Its queue can also be filtered to active or expired contracts, prepared once, checked for completeness per partition, and driven one forward-fetch or gap-fill unit per call, yielding before its next IBKR request at chunk or gap boundaries; the manual `main()` drains the queue until empty.
+- **IBKR access:** [`interface_ibkr.py`](../interface_ibkr.py) connects to local TWS, constructs stock, index, and futures requests, retrieves historical bars, and paces requests. `setupConnection()` prints failures and exits for manual scripts; `connect_or_raise()` disconnects a failed client and raises `ConnectionError` for callers that handle retries.
 - **Split history:** [`stock_split_sync.py`](../stock_split_sync.py) selects tracked non-index symbols from the equity watchlist and existing stock tables. At startup and during each bulk-update cycle it checks up to 50 due symbols or runs for 120 seconds, whichever comes first. A successful symbol is due again after 24 hours. Yahoo requests are at least one second apart. The provider-wide exponential cooldown after a rate limit is persisted, so IBKR history work can continue and a later cycle or run can resume split checks. [`yfinance_splits.py`](../yfinance_splits.py) fetches and validates Yahoo's full split history.
 - **SQLite access:** [`interface_localDB.py`](../interface_localDB.py) writes price history, removes duplicate dates, and updates lookup metadata. [`interface_localDb_old.py`](../interface_localDb_old.py) forwards legacy calls to it. Shared connection, date, string, and exchange lookup helpers live in [`local_db_shared.py`](../local_db_shared.py). [`db_utils.py`](../db_utils.py) contains additional database maintenance utilities. Price-history tables are named by symbol, instrument type or futures expiry, and interval, such as `SPY_stock_1day` or `ES_202612_1day`.
 - **SPX index ticks:** [`maintainSPXTicks.py`](../maintainSPXTicks.py) collects event-driven SPX ticks from IBKR historical tick requests into its own SQLite file. It does not write the equities or futures databases, and the bar collectors do not discover or alter tick tables. See [SPX tick history](#spx-tick-history).
@@ -97,7 +98,7 @@ Run the maintenance commands from this directory:
 
 Every command exits 1 and logs an error line when it fails, including a refused IBKR connection or a dropped socket, so an unattended scheduler does not treat a failed run as success.
 
-A single-instance lock at `<absolute db path>.lock` stops two tick writers, so relative and absolute spellings of the same database share one lock. It does not coordinate with the bar or futures collectors. IBKR's historical-data pacing budget is shared at the account level, so do not run `--backfill`, `--daily`, or `--repair` while `getHistoricalData.py` or a futures maintenance script is making requests. Run the initial backfill when those collectors are idle, and run `--daily` after the bar collector finishes. The log is appended to `logs/spx_ticks_YYYYMMDD.log` in Eastern time.
+A single-instance lock at `<absolute db path>.lock` (using the shared `process_lock.py` primitive) stops two tick writers, so relative and absolute spellings of the same database share one lock. The primitive is reusable by other single-instance maintenance processes; it does not coordinate with the bar or futures collectors. IBKR's historical-data pacing budget is shared at the account level, so do not run `--backfill`, `--daily`, or `--repair` while `getHistoricalData.py` or a futures maintenance script is making requests. Run the initial backfill when those collectors are idle, and run `--daily` after the bar collector finishes. The log is appended to `logs/spx_ticks_YYYYMMDD.log` in Eastern time.
 
 ### Tick read access
 
@@ -153,7 +154,7 @@ flowchart TD
     G --> J["Later maintenance: earlier history and gaps"]
 ```
 
-The two futures maintenance scripts use different control flows. The v2 script persists contract and interval status in `00-progress_tracker` so its queue can resume across runs. The diagram shows their shared data path, not a single execution sequence followed by every script.
+The two futures maintenance scripts use different control flows. The v2 script persists contract and interval status in `00-progress_tracker` so its queue can resume across runs; it can be driven one bounded forward-fetch or gap-fill unit at a time for active or expired contracts, yielding before its next request at chunk or gap boundaries. The diagram shows their shared data path, not a single execution sequence followed by every script.
 
 ## Derived data and consumers
 

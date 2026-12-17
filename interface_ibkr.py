@@ -98,14 +98,16 @@ def _addspace(myStr):
 
 def connect_or_raise(clientId=10, host='127.0.0.1', port=7496):
     """Connect to IBKR and raise ``ConnectionError`` instead of exiting."""
-    client = IB()
+    client = None
     try:
+        client = IB()
         client.connect(host, port, clientId=clientId)
     except Exception as exc:
-        try:
-            client.disconnect()
-        except Exception:
-            pass
+        if client is not None:
+            try:
+                client.disconnect()
+            except Exception:
+                pass
         raise ConnectionError('Could not connect with IBKR') from exc
     return client
 
@@ -122,7 +124,7 @@ def setupConnection(clientId=10):
         print('%s: [yellow]Connecting with IBKR...[/yellow]'%(datetime.datetime.now().strftime('%H:%M:%S')))
         ibkr = connect_or_raise(clientId=clientId)
         print('%s: [green]  Success![/green]'%(datetime.datetime.now().strftime('%H:%M:%S')))
-    except ConnectionError as e:
+    except Exception as e:
         print('[red]  Could not connect with IBKR![/red]\n')
         print(e)
         exit()
