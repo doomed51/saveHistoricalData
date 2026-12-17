@@ -49,6 +49,7 @@ from process_lock import process_lock
 
 POLL_SECONDS = 30
 UNIT_BUDGET_MINUTES = 15
+IDLE_COMPLETE_RECHECK_MINUTES = 60
 CONNECTION_REFRESH_SECONDS = 30 * 60
 LOG_DIR = 'logs'
 _FALLBACK_STATE_DB = 'X:/data/ibkr/maintenance_state.db'
@@ -331,8 +332,17 @@ class Scheduler:
         completed_at = self.clock()
         details = result.detail or None
         if result.status == 'done':
+            next_attempt_at = None
+            if work.kind == 'idle':
+                next_attempt_at = completed_at + datetime.timedelta(
+                    minutes=IDLE_COMPLETE_RECHECK_MINUTES
+                )
             self.store.record_success(
-                work.lane, completed_at, session=work.session, details=details
+                work.lane,
+                completed_at,
+                session=work.session,
+                details=details,
+                next_attempt_at=next_attempt_at,
             )
             logger.info(
                 'success lane=%s session=%s', work.lane, work.session

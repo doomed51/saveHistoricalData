@@ -665,6 +665,53 @@ class TestScheduler(unittest.TestCase):
             self.store.get('tick_backfill').last_success_session
         )
 
+    def test_idle_done_defers_lane_without_advancing_timed_lanes(self):
+        off_hours = datetime.datetime(2026, 10, 21, 12, 0, tzinfo=EASTERN)
+        self._complete_timed_lanes(
+            off_hours, '2026-10-20', '2026-10-20', '2026-10-16'
+        )
+        for lane in ('futures_backfill', 'tick_backfill'):
+            self.store.record_failure(
+                lane, off_hours, 'parked',
+                off_hours + datetime.timedelta(days=1),
+            )
+        runner = Mock(
+            return_value=LaneResult('stock_prehistory', 'done')
+        )
+        connections = MagicMock()
+        connections.get.return_value = MagicMock()
+        scheduler = maintainAll.Scheduler(
+            self.store,
+            {'stock_prehistory': runner},
+            connections=connections,
+            clock=lambda: off_hours,
+            log_dir=self.log_dir,
+        )
+
+        work = scheduler.step(off_hours)
+
+        self.assertEqual(work.lane, 'stock_prehistory')
+        state = self.store.get('stock_prehistory')
+        self.assertIsNone(state.last_success_session)
+        self.assertEqual(
+            datetime.datetime.fromisoformat(state.next_attempt_at),
+            off_hours + datetime.timedelta(
+                minutes=maintainAll.IDLE_COMPLETE_RECHECK_MINUTES
+            ),
+        )
+        self.assertIsNone(scheduler.step(off_hours))
+        self.assertEqual(runner.call_count, 1)
+        self.assertEqual(
+            self.store.get('tick_latest').last_success_session, '2026-10-20'
+        )
+
+        scheduler.step(
+            off_hours + datetime.timedelta(
+                minutes=maintainAll.IDLE_COMPLETE_RECHECK_MINUTES
+            )
+        )
+        self.assertEqual(runner.call_count, 2)
+
     def test_idle_failure_retries_with_backoff(self):
         off_hours = datetime.datetime(2026, 10, 21, 12, 0, tzinfo=EASTERN)
         self._complete_timed_lanes(

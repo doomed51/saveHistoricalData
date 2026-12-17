@@ -113,22 +113,26 @@ def _list_contracts_for_symbol(ib, symbol, lookahead_months=LOOKAHEAD_MONTHS):
     return details_df[['symbol', 'expiry', 'contract']]
 
 
-def _list_all_target_contracts(ib):
+def _list_all_target_contracts(ib, should_yield=None):
     watchlist = _getWatchlist(config.watchlist_futures)
     all_contracts = []
+    interrupted = False
 
     for symbol in watchlist['symbol'].tolist():
+        if should_yield is not None and should_yield():
+            interrupted = True
+            break
         one_symbol_contracts = _list_contracts_for_symbol(ib, symbol)
         if not one_symbol_contracts.empty:
             all_contracts.append(one_symbol_contracts)
 
     if not all_contracts:
-        return pd.DataFrame(columns=['symbol', 'expiry', 'contract'])
+        return pd.DataFrame(columns=['symbol', 'expiry', 'contract']), interrupted
 
     contracts = pd.concat(all_contracts, ignore_index=True)
     contracts['expiry_dt'] = contracts['expiry'].apply(_parse_expiry_to_datetime)
     contracts = contracts.sort_values(['expiry_dt', 'symbol']).reset_index(drop=True)
-    return contracts[['symbol', 'expiry', 'contract']]
+    return contracts[['symbol', 'expiry', 'contract']], interrupted
 
 
 def _safe_get_table_bounds(conn, tablename):
@@ -172,61 +176,62 @@ def _upsert_progress_row(conn, symbol, expiry, interval, status, earliest_timest
     db.upsert_progress_tracker_row(conn, payload, PROGRESS_TABLE)
 
 
-def _initialize_progress_tracker(conn, ib):
+def _initialize_progress_tracker(conn, ib, should_yield=None):
     db.create_progress_tracker_table(conn, PROGRESS_TABLE)
+    if should_yield is not None and should_yield():
+        return True
 
-    contracts = _list_all_target_contracts(ib)
-
-    if contracts.empty:
-        return
-    
+    contracts, interrupted = _list_all_target_contracts(
+        ib, should_yield=should_yield
+    )
     existing_tracker = db.get_progress_tracker(conn, PROGRESS_TABLE)
 
+    if not contracts.empty:
+        for interval in TRACKED_INTERVALS:
+            for row in contracts.itertuples(index=False):
+                if should_yield is not None and should_yield():
+                    return True
+                symbol = row.symbol
+                expiry = str(row.expiry)
+                tablename = '%s_%s_%s' % (symbol, expiry, interval.replace(' ', ''))
 
-    for interval in TRACKED_INTERVALS:
-        for row in contracts.itertuples(index=False):
-            symbol = row.symbol
-            expiry = str(row.expiry)
-            tablename = '%s_%s_%s' % (symbol, expiry, interval.replace(' ', ''))
+                if not existing_tracker.empty and tablename in existing_tracker['tablename'].values:
+                    continue
 
+                _, max_date = _safe_get_table_bounds(conn, tablename)
+                target_end_date = _get_target_end_date(expiry)
 
-
-            if not existing_tracker.empty and tablename in existing_tracker['tablename'].values:
-                continue
-
-            _, max_date = _safe_get_table_bounds(conn, tablename)
-            target_end_date = _get_target_end_date(expiry)
-
-            if max_date is None or pd.isna(max_date):
-                _upsert_progress_row(
-                    conn,
-                    symbol=symbol,
-                    expiry=expiry,
-                    interval=interval,
-                    status='not_started',
-                    earliest_timestamp=None,
-                    last_fetched_end_date=None,
-                )
-            elif max_date >= target_end_date:
-                _upsert_progress_row(
-                    conn,
-                    symbol=symbol,
-                    expiry=expiry,
-                    interval=interval,
-                    status='gap_fill_in_progress',
-                    earliest_timestamp=None,
-                    last_fetched_end_date=max_date,
-                )
-            else:
-                _upsert_progress_row(
-                    conn,
-                    symbol=symbol,
-                    expiry=expiry,
-                    interval=interval,
-                    status='forward_fetch_in_progress',
-                    earliest_timestamp=None,
-                    last_fetched_end_date=max_date,
-                )
+                if max_date is None or pd.isna(max_date):
+                    _upsert_progress_row(
+                        conn,
+                        symbol=symbol,
+                        expiry=expiry,
+                        interval=interval,
+                        status='not_started',
+                        earliest_timestamp=None,
+                        last_fetched_end_date=None,
+                    )
+                elif max_date >= target_end_date:
+                    _upsert_progress_row(
+                        conn,
+                        symbol=symbol,
+                        expiry=expiry,
+                        interval=interval,
+                        status='gap_fill_in_progress',
+                        earliest_timestamp=None,
+                        last_fetched_end_date=max_date,
+                    )
+                else:
+                    _upsert_progress_row(
+                        conn,
+                        symbol=symbol,
+                        expiry=expiry,
+                        interval=interval,
+                        status='forward_fetch_in_progress',
+                        earliest_timestamp=None,
+                        last_fetched_end_date=max_date,
+                    )
+    return interrupted
 
 
 def _set_active_contracts_in_progress_tracker(conn, ib): 
@@ -257,9 +262,25 @@ def _set_active_contracts_in_progress_tracker(conn, ib):
             )
 
 
-def prepare(conn, ib):
-    _initialize_progress_tracker(conn, ib)
+def prepare(conn, ib, should_yield=None):
+    if should_yield is None:
+        interrupted = _initialize_progress_tracker(conn, ib)
+    else:
+        interrupted = _initialize_progress_tracker(
+            conn, ib, should_yield=should_yield
+        )
+    if interrupted is True:
+        return True
     _set_active_contracts_in_progress_tracker(conn, ib)
+    return False
+
+
+def prepare_backfill(conn, ib, should_yield=None):
+    if should_yield is None:
+        return _initialize_progress_tracker(conn, ib)
+    return _initialize_progress_tracker(
+        conn, ib, should_yield=should_yield
+    )
 
 
 def _get_work_queue(conn, interval, active_only=None):

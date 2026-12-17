@@ -404,9 +404,9 @@ class TestFuturesWeeklyAndTermStructure(unittest.TestCase):
                 MagicMock(), '2026-10-30', lambda: False
             )
 
-        self.assertEqual(first.status, 'progress')
-        self.assertEqual(second.status, 'progress')
-        self.assertEqual(third.status, 'progress')
+        self.assertEqual(first.status, 'retry')
+        self.assertEqual(second.status, 'retry')
+        self.assertEqual(third.status, 'retry')
         self.assertEqual(prepare.call_count, 2)
         self.assertEqual(unit.call_count, 3)
 
@@ -448,7 +448,9 @@ class TestFuturesWeeklyAndTermStructure(unittest.TestCase):
              patch.object(
                  runners.futures_v2, 'run_work_unit', return_value=worked
              ), \
-             patch.object(runners.futures_v2, 'is_complete') as complete, \
+             patch.object(
+                 runners.futures_v2, 'is_complete', return_value=False
+             ) as complete, \
              patch.object(
                  runners.db, 'sqlite_connection', return_value=self.conn_ctx
              ):
@@ -457,7 +459,31 @@ class TestFuturesWeeklyAndTermStructure(unittest.TestCase):
             )
 
         self.assertEqual(result.status, 'progress')
-        complete.assert_not_called()
+        complete.assert_called_once_with(self.conn, active_only=True)
+
+    def test_futures_weekly_reports_done_when_work_completes_queue(self):
+        worked = {
+            'did_work': True,
+            'interrupted': False,
+            'tablename': 'ES_209912_1day',
+            'phase': 'forward',
+            'api_calls': 1,
+        }
+        with patch.object(runners.futures_v2, 'prepare'), \
+             patch.object(
+                 runners.futures_v2, 'run_work_unit', return_value=worked
+             ), \
+             patch.object(
+                 runners.futures_v2, 'is_complete', return_value=True
+             ), \
+             patch.object(
+                 runners.db, 'sqlite_connection', return_value=self.conn_ctx
+             ):
+            result = runners.run_futures_weekly_unit(
+                MagicMock(), '2026-10-23', lambda: False
+            )
+
+        self.assertEqual(result.status, 'done')
 
     def test_futures_backfill_prepares_once_and_uses_expired_queue(self):
         worked = {
@@ -469,10 +495,15 @@ class TestFuturesWeeklyAndTermStructure(unittest.TestCase):
         }
         should_yield = lambda: False
         ibkr = MagicMock()
-        with patch.object(runners.futures_v2, 'prepare') as prepare, \
+        with patch.object(
+            runners.futures_v2, 'prepare_backfill', return_value=False
+        ) as prepare, \
              patch.object(
                  runners.futures_v2, 'run_work_unit', return_value=worked
              ) as unit, \
+             patch.object(
+                 runners.futures_v2, 'is_complete', return_value=False
+             ) as complete, \
              patch.object(
                  runners.db, 'sqlite_connection', return_value=self.conn_ctx
              ):
@@ -482,23 +513,28 @@ class TestFuturesWeeklyAndTermStructure(unittest.TestCase):
         self.assertEqual(first.lane, 'futures_backfill')
         self.assertEqual(first.status, 'progress')
         self.assertEqual(second.status, 'progress')
-        prepare.assert_called_once()
+        prepare.assert_called_once_with(
+            self.conn, ibkr, should_yield=should_yield
+        )
         self.assertEqual(unit.call_count, 2)
         unit.assert_called_with(
             self.conn, ibkr, active_only=False, should_yield=should_yield
         )
+        self.assertEqual(complete.call_count, 2)
+        complete.assert_called_with(self.conn, active_only=False)
 
     def test_futures_backfill_empty_queue_is_done(self):
-        with patch.object(runners.futures_v2, 'prepare'), \
-             patch.object(
-                 runners.futures_v2,
-                 'run_work_unit',
-                 return_value=self.no_work,
-             ) as unit, \
-             patch.object(runners.futures_v2, 'is_complete') as complete, \
-             patch.object(
-                 runners.db, 'sqlite_connection', return_value=self.conn_ctx
-             ):
+        with patch.object(
+            runners.futures_v2, 'prepare_backfill', return_value=False
+        ), patch.object(
+            runners.futures_v2,
+            'run_work_unit',
+            return_value=self.no_work,
+        ) as unit, patch.object(
+            runners.futures_v2, 'is_complete', return_value=True
+        ) as complete, patch.object(
+            runners.db, 'sqlite_connection', return_value=self.conn_ctx
+        ):
             result = runners.run_futures_backfill_unit(
                 MagicMock(), lambda: False
             )
@@ -507,7 +543,26 @@ class TestFuturesWeeklyAndTermStructure(unittest.TestCase):
         self.assertEqual(result.status, 'done')
         unit.assert_called_once()
         self.assertIs(unit.call_args.kwargs['active_only'], False)
-        complete.assert_not_called()
+        complete.assert_called_once_with(self.conn, active_only=False)
+
+    def test_futures_backfill_no_work_incomplete_reports_retry(self):
+        with patch.object(
+            runners.futures_v2, 'prepare_backfill', return_value=False
+        ), patch.object(
+            runners.futures_v2,
+            'run_work_unit',
+            return_value=self.no_work,
+        ), patch.object(
+            runners.futures_v2, 'is_complete', return_value=False
+        ), patch.object(
+            runners.db, 'sqlite_connection', return_value=self.conn_ctx
+        ):
+            result = runners.run_futures_backfill_unit(
+                MagicMock(), lambda: False
+            )
+
+        self.assertEqual(result.status, 'retry')
+        self.assertTrue(result.error)
 
     def test_tick_backfill_passes_runtime_budget_and_range(self):
         with patch.object(
@@ -516,9 +571,7 @@ class TestFuturesWeeklyAndTermStructure(unittest.TestCase):
             runners.tick, '_write_resources'
         ) as resources, patch.object(
             runners.tick, 'run_backfill', return_value={'processed': 2}
-        ) as backfill, patch.object(
-            runners, 'latest_nyse_session', return_value='2026-10-21'
-        ):
+        ) as backfill:
             resource = MagicMock()
             resource.__enter__.return_value = (
                 MagicMock(), MagicMock(), MagicMock()
@@ -549,13 +602,49 @@ class TestFuturesWeeklyAndTermStructure(unittest.TestCase):
              ), \
              patch.object(
                  runners.tick, 'run_backfill', return_value={'processed': 0}
-             ), \
-             patch.object(
-                 runners, 'latest_nyse_session', return_value='2026-10-21'
              ):
             result = runners.run_tick_backfill_unit(15.0, NOW)
 
         self.assertEqual(result.status, 'done')
+
+    def test_tick_backfill_stopped_early_without_sessions_is_progress(self):
+        resource = MagicMock()
+        resource.__enter__.return_value = (MagicMock(), MagicMock(), MagicMock())
+        resource.__exit__.return_value = False
+        with patch.object(runners.tick, 'configure_logging'), \
+             patch.object(
+                 runners.tick, '_write_resources', return_value=resource
+             ), \
+             patch.object(
+                 runners.tick,
+                 'run_backfill',
+                 return_value={'processed': 0, 'stopped_early': True},
+             ):
+            result = runners.run_tick_backfill_unit(15.0, NOW)
+
+        self.assertEqual(result.status, 'progress')
+
+    def test_tick_backfill_failed_sessions_report_retry(self):
+        resource = MagicMock()
+        resource.__enter__.return_value = (MagicMock(), MagicMock(), MagicMock())
+        resource.__exit__.return_value = False
+        with patch.object(runners.tick, 'configure_logging'), \
+             patch.object(
+                 runners.tick, '_write_resources', return_value=resource
+             ), \
+             patch.object(
+                 runners.tick,
+                 'run_backfill',
+                 return_value={
+                     'processed': 1,
+                     'stopped_early': False,
+                     'status_counts': {'failed': 1},
+                 },
+             ):
+            result = runners.run_tick_backfill_unit(15.0, NOW)
+
+        self.assertEqual(result.status, 'retry')
+        self.assertIn('failed', result.error)
 
     def test_tick_backfill_forwards_yield_callback(self):
         should_yield = lambda: False
@@ -568,10 +657,7 @@ class TestFuturesWeeklyAndTermStructure(unittest.TestCase):
              ), \
              patch.object(
                  runners.tick, 'run_backfill', return_value={'processed': 1}
-             ) as backfill, \
-             patch.object(
-                 runners, 'latest_nyse_session', return_value='2026-10-21'
-             ):
+             ) as backfill:
             runners.run_tick_backfill_unit(
                 15.0, NOW, should_yield=should_yield
             )

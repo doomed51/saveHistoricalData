@@ -807,17 +807,26 @@ def _latest_completed_session(now_et=None):
     return closed[-1]
 
 
+def default_backfill_range(now_et=None):
+    """Return the default three-year backfill range through the last close."""
+    moment = _now_et() if now_et is None else _et_naive(now_et)
+    today = moment.date()
+    start_date = (
+        pd.Timestamp(today) - pd.DateOffset(years=config.tick_backfill_years)
+    ).date().isoformat()
+    end_date = _latest_completed_session(moment)
+    return start_date, end_date
+
+
 def _resolve_range(args):
     """Return the inclusive ``(start_date, end_date)`` for a CLI command."""
+    if args.start is not None and args.end is not None:
+        return args.start, args.end
+    start_date, end_date = default_backfill_range()
     if args.start is not None:
         start_date = args.start
-    else:
-        today = _now_et().date()
-        start_date = (
-            pd.Timestamp(today)
-            - pd.DateOffset(years=config.tick_backfill_years)
-        ).date().isoformat()
-    end_date = args.end if args.end is not None else _latest_completed_session()
+    if args.end is not None:
+        end_date = args.end
     return start_date, end_date
 
 

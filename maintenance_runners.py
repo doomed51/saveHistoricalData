@@ -2,8 +2,6 @@
 
 import dataclasses
 
-from dateutil.relativedelta import relativedelta
-
 import config
 import getHistoricalData as historical
 import interface_localDB as db
@@ -101,11 +99,28 @@ def run_futures_weekly_unit(ibkr, week_session, should_yield):
     global _PREPARED_WEEK
     with db.sqlite_connection(config.dbname_futures) as conn:
         if _PREPARED_WEEK != week_session:
-            futures_v2.prepare(conn, ibkr)
+            interrupted = futures_v2.prepare(
+                conn, ibkr, should_yield=should_yield
+            )
+            if interrupted is True:
+                return LaneResult(
+                    lane='futures_weekly',
+                    status='progress',
+                    detail={
+                        'week_session': week_session,
+                        'interrupted': True,
+                    },
+                )
             _PREPARED_WEEK = week_session
         result = futures_v2.run_work_unit(
             conn, ibkr, active_only=True, should_yield=should_yield
         )
+        if futures_v2.is_complete(conn, active_only=True):
+            return LaneResult(
+                lane='futures_weekly',
+                status='done',
+                detail={'week_session': week_session},
+            )
         if result['did_work']:
             return LaneResult(
                 lane='futures_weekly',
@@ -117,15 +132,10 @@ def run_futures_weekly_unit(ibkr, week_session, should_yield):
                     'interrupted': result.get('interrupted', False),
                 },
             )
-        if futures_v2.is_complete(conn, active_only=True):
-            return LaneResult(
-                lane='futures_weekly',
-                status='done',
-                detail={'week_session': week_session},
-            )
     return LaneResult(
         lane='futures_weekly',
-        status='progress',
+        status='retry',
+        error='futures active queue is not complete yet',
         detail={'week_session': week_session},
     )
 
@@ -134,21 +144,35 @@ def run_futures_backfill_unit(ibkr, should_yield):
     global _PREPARED_BACKFILL
     with db.sqlite_connection(config.dbname_futures) as conn:
         if not _PREPARED_BACKFILL:
-            futures_v2.prepare(conn, ibkr)
+            interrupted = futures_v2.prepare_backfill(
+                conn, ibkr, should_yield=should_yield
+            )
+            if interrupted is True:
+                return LaneResult(
+                    lane='futures_backfill',
+                    status='progress',
+                    detail={'interrupted': True},
+                )
             _PREPARED_BACKFILL = True
         result = futures_v2.run_work_unit(
             conn, ibkr, active_only=False, should_yield=should_yield
         )
-    if not result['did_work']:
-        return LaneResult(lane='futures_backfill', status='done')
+        if futures_v2.is_complete(conn, active_only=False):
+            return LaneResult(lane='futures_backfill', status='done')
+        if result['did_work']:
+            return LaneResult(
+                lane='futures_backfill',
+                status='progress',
+                detail={
+                    'tablename': result.get('tablename'),
+                    'phase': result.get('phase'),
+                    'interrupted': result.get('interrupted', False),
+                },
+            )
     return LaneResult(
         lane='futures_backfill',
-        status='progress',
-        detail={
-            'tablename': result.get('tablename'),
-            'phase': result.get('phase'),
-            'interrupted': result.get('interrupted', False),
-        },
+        status='retry',
+        error='expired futures queue is not complete yet',
     )
 
 
@@ -162,16 +186,14 @@ def run_tick_backfill_unit(max_runtime_minutes, now, should_yield=None):
         now_et = now.replace(tzinfo=EASTERN).replace(tzinfo=None)
     else:
         now_et = now.astimezone(EASTERN).replace(tzinfo=None)
-    end_date = latest_nyse_session(now)
-    if end_date is None:
+    try:
+        start_date, end_date = tick.default_backfill_range(now_et)
+    except RuntimeError as exc:
         return LaneResult(
             lane='tick_backfill',
             status='retry',
-            error='no completed NYSE session',
+            error=str(exc),
         )
-    start_date = (
-        now_et.date() - relativedelta(years=config.tick_backfill_years)
-    ).isoformat()
     tick.configure_logging(now_et=now_et)
     with tick._write_resources(config.dbname_ticks) as (tick_ib, conn, contract):
         summary = tick.run_backfill(
@@ -183,15 +205,29 @@ def run_tick_backfill_unit(max_runtime_minutes, now, should_yield=None):
             max_runtime_minutes=max_runtime_minutes,
             should_yield=should_yield,
         )
+    status_counts = summary.get('status_counts', {})
+    detail = {
+        'start_date': start_date,
+        'end_date': end_date,
+        'processed': summary['processed'],
+        'stopped_early': summary.get('stopped_early', False),
+        'status_counts': status_counts,
+    }
+    if status_counts.get('failed', 0) > 0:
+        return LaneResult(
+            lane='tick_backfill',
+            status='retry',
+            error='tick backfill failed %d session(s)' % status_counts['failed'],
+            detail=detail,
+        )
+    if summary.get('stopped_early') or summary['processed'] > 0:
+        status = 'progress'
+    else:
+        status = 'done'
     return LaneResult(
         lane='tick_backfill',
-        status='progress' if summary['processed'] > 0 else 'done',
-        detail={
-            'start_date': start_date,
-            'end_date': end_date,
-            'processed': summary['processed'],
-            'stopped_early': summary.get('stopped_early', False),
-        },
+        status=status,
+        detail=detail,
     )
 
 

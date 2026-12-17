@@ -77,6 +77,17 @@ class TestMaintenanceState(unittest.TestCase):
         self.assertIsNone(state.last_error)
         self.assertEqual(state.details, {'verified': True})
 
+    def test_success_can_defer_next_attempt_for_idle_lanes(self):
+        now = datetime.datetime(2026, 10, 21, 12, 0, tzinfo=EASTERN)
+        later = now + datetime.timedelta(minutes=60)
+        self.store.record_success(
+            'stock_prehistory', now, next_attempt_at=later
+        )
+        state = self.store.get('stock_prehistory')
+        self.assertEqual(
+            datetime.datetime.fromisoformat(state.next_attempt_at), later
+        )
+
     def test_state_survives_reopen(self):
         now = datetime.datetime(2026, 10, 21, 18, 0, tzinfo=EASTERN)
         self.store.record_success('tick_latest', now, session='2026-10-21')

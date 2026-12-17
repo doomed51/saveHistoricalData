@@ -127,6 +127,42 @@ class TestQueuePartition(FuturesV2TestCase):
         initialize.assert_called_once_with(fake_conn, fake_ib)
         active.assert_called_once_with(fake_conn, fake_ib)
 
+    def test_prepare_stops_before_active_reset_when_yielded(self):
+        fake_conn = MagicMock()
+        fake_ib = MagicMock()
+        should_yield = lambda: True
+        with patch.object(
+            v2, '_initialize_progress_tracker', return_value=True
+        ) as initialize, \
+             patch.object(v2, '_set_active_contracts_in_progress_tracker') as active:
+            interrupted = v2.prepare(
+                fake_conn, fake_ib, should_yield=should_yield
+            )
+
+        self.assertTrue(interrupted)
+        initialize.assert_called_once_with(
+            fake_conn, fake_ib, should_yield=should_yield
+        )
+        active.assert_not_called()
+
+    def test_prepare_backfill_only_initializes_tracker(self):
+        fake_conn = MagicMock()
+        fake_ib = MagicMock()
+        should_yield = lambda: False
+        with patch.object(
+            v2, '_initialize_progress_tracker', return_value=False
+        ) as initialize, \
+             patch.object(v2, '_set_active_contracts_in_progress_tracker') as active:
+            interrupted = v2.prepare_backfill(
+                fake_conn, fake_ib, should_yield=should_yield
+            )
+
+        self.assertFalse(interrupted)
+        initialize.assert_called_once_with(
+            fake_conn, fake_ib, should_yield=should_yield
+        )
+        active.assert_not_called()
+
 
 class TestYieldHooks(FuturesV2TestCase):
     def test_forward_fetch_yields_before_earliest_timestamp_request(self):

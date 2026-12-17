@@ -152,15 +152,21 @@ class StateStore:
         )
         conn.commit()
 
-    def record_success(self, lane, now, session=None, details=None):
+    def record_success(
+        self, lane, now, session=None, details=None, next_attempt_at=None
+    ):
         self._ensure_row(lane)
         fields = [
             'last_success_at = ?',
             'attempt_count = 0',
-            'next_attempt_at = NULL',
             'last_error = NULL',
         ]
         values = [_iso(now)]
+        if next_attempt_at is None:
+            fields.append('next_attempt_at = NULL')
+        else:
+            fields.append('next_attempt_at = ?')
+            values.append(_iso(next_attempt_at))
         if session is not None:
             fields.append('last_success_session = ?')
             values.append(session)
