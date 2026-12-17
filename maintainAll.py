@@ -9,13 +9,15 @@ import signal
 import sqlite3
 import sys
 import threading
+import time
 from logging.handlers import TimedRotatingFileHandler
 from zoneinfo import ZoneInfo
 
 os.environ['NO_COLOR'] = '1'
 
 import config
-from maintenance_jobs import run_tick_latest
+import interface_ibkr
+from maintenance_jobs import run_stock_latest, run_tick_latest
 from maintenance_schedule import (
     EASTERN,
     IDLE_LANES,
@@ -35,6 +37,7 @@ from process_lock import process_lock
 
 POLL_SECONDS = 30
 UNIT_BUDGET_MINUTES = 15
+CONNECTION_REFRESH_SECONDS = 30 * 60
 LOG_DIR = 'logs'
 _FALLBACK_STATE_DB = 'X:/data/ibkr/maintenance_state.db'
 
@@ -43,6 +46,47 @@ logger = logging.getLogger('maintain_all')
 
 def eastern_now():
     return datetime.datetime.now(EASTERN)
+
+
+class ConnectionManager:
+    def __init__(self, client_id=10):
+        self.client_id = client_id
+        self._ibkr = None
+        self._connected_at = None
+
+    def _connect(self):
+        client = interface_ibkr.connect_or_raise(clientId=self.client_id)
+        self._ibkr = client
+        self._connected_at = time.monotonic()
+        return client
+
+    def get(self):
+        if self._ibkr is None:
+            return self._connect()
+        if (
+            self._connected_at is None
+            or (time.monotonic() - self._connected_at)
+            >= CONNECTION_REFRESH_SECONDS
+        ):
+            return self.refresh()
+        return self._ibkr
+
+    def refresh(self):
+        self.invalidate()
+        return self._connect()
+
+    def invalidate(self):
+        client = self._ibkr
+        self._ibkr = None
+        self._connected_at = None
+        if client is not None:
+            try:
+                client.disconnect()
+            except Exception:
+                pass
+
+    def close(self):
+        self.invalidate()
 
 
 def default_state_db_path():
@@ -76,6 +120,9 @@ def default_jobs(clock=eastern_now):
     return {
         'tick_latest': lambda work, ibkr, should_yield: run_tick_latest(
             clock(), work.session
+        ),
+        'stock_latest': lambda work, ibkr, should_yield: run_stock_latest(
+            ibkr, work.session
         ),
     }
 
@@ -113,7 +160,11 @@ class Scheduler:
     def run_once(self, lane):
         now = self.clock()
         kind, requires_shared = self._lane_descriptor(lane)
-        session = latest_nyse_session(now) if lane == 'tick_latest' else None
+        session = (
+            latest_nyse_session(now)
+            if lane in ('tick_latest', 'stock_latest')
+            else None
+        )
         work = WorkItem(
             lane=lane,
             kind=kind,
@@ -136,6 +187,8 @@ class Scheduler:
     def _lane_descriptor(lane):
         if lane == 'tick_latest':
             return 'timed', False
+        if lane == 'stock_latest':
+            return 'timed', True
         raise ValueError('unknown lane: %s' % lane)
 
     def _higher_priority_due(self, lane, now):
@@ -319,18 +372,20 @@ def main(argv=None):
             with _run_logging():
                 with process_lock(state_path + '.lock'):
                     store = StateStore(state_path)
+                    connections = ConnectionManager()
                     try:
                         store.initialize()
                         scheduler = Scheduler(
                             store,
                             default_jobs(clock),
-                            connections=None,
+                            connections=connections,
                             clock=clock,
                             stop=threading.Event(),
                             log_dir=LOG_DIR,
                         )
                         scheduler.run_once(args.once)
                     finally:
+                        connections.close()
                         store.close()
         except KeyboardInterrupt:
             return 0
@@ -344,12 +399,13 @@ def main(argv=None):
         with _run_logging():
             with process_lock(state_path + '.lock'):
                 store = StateStore(state_path)
+                connections = ConnectionManager()
                 try:
                     store.initialize()
                     scheduler = Scheduler(
                         store,
                         default_jobs(clock),
-                        connections=None,
+                        connections=connections,
                         clock=clock,
                         stop=stop,
                         log_dir=LOG_DIR,
@@ -360,6 +416,7 @@ def main(argv=None):
                     finally:
                         _restore_stop_handlers(previous)
                 finally:
+                    connections.close()
                     store.close()
     except KeyboardInterrupt:
         return 0

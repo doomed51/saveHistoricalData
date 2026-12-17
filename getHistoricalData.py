@@ -277,7 +277,7 @@ inputs:
         to keep track of. existing records will be kept up to date by default) 
     updateThresholdDays.int -> only updates records that are older than this number of days
 """
-def updateRecords(updateThresholdDays = 1):
+def updateRecords(updateThresholdDays = 1, ibkr=None):
 
     #### check for new tickers 
     # read in tickerlist.txt
@@ -292,7 +292,9 @@ def updateRecords(updateThresholdDays = 1):
     with db.sqlite_connection(_dbName_index) as conn:
         # records = db.getRecords(conn)
         records = db.getRecords(conn)
-    
+
+    symbolsWithOutdatedData = pd.DataFrame()
+    newlyAddedSymbols = pd.DataFrame()
     if not records.empty: ## if database contains some records, check if any need to be updated
         symbolsWithOutdatedData = records.loc[records['daysSinceLastUpdate'] >= updateThresholdDays]
         newlyAddedSymbols = symbolList[~symbolList['symbol'].isin(records['symbol'])]
@@ -303,17 +305,20 @@ def updateRecords(updateThresholdDays = 1):
 
     
     if (not symbolsWithOutdatedData.empty or not newlyAddedSymbols.empty):
-        try:
-            ibkr = ib.setupConnection()
-        except:
-            print('[red] Could not connect to IBKR[/red]')
-            return
+        owns_connection = ibkr is None
+        if owns_connection:
+            try:
+                ibkr = ib.setupConnection()
+            except:
+                print('[red] Could not connect to IBKR[/red]')
+                return
         
         # update history in local DB 
         updateRecordHistory(ibkr, records, symbolsWithOutdatedData, newlyAddedSymbols)
 
-        # disconnect from ibkr
-        if ibkr: ibkr.disconnect()
+        # disconnect from ibkr only when this call owns the connection
+        if owns_connection and ibkr:
+            ibkr.disconnect()
         
         # get updated records from db 
         # with db.sqlite_connection(_dbName_index) as conn:

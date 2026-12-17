@@ -62,7 +62,7 @@ def retry_delay(attempt_count):
     return datetime.timedelta(minutes=BACKOFF_MINUTES[index])
 
 
-def tick_lane_due(state, now):
+def _daily_lane_due(state, now):
     session = latest_nyse_session(now)
     if session is None:
         return False
@@ -74,12 +74,18 @@ def tick_lane_due(state, now):
     )
 
 
-def select_next_work(states, now, idle_cursor=0):
-    tick_state = states.get('tick_latest')
-    if tick_state is None:
-        from maintenance_state import LaneState
+def tick_lane_due(state, now):
+    return _daily_lane_due(state, now)
 
-        tick_state = LaneState(lane='tick_latest')
+
+def stock_lane_due(state, now):
+    return _daily_lane_due(state, now)
+
+
+def select_next_work(states, now, idle_cursor=0):
+    from maintenance_state import LaneState
+
+    tick_state = states.get('tick_latest') or LaneState(lane='tick_latest')
     if tick_lane_due(tick_state, now):
         session = latest_nyse_session(now)
         if session is not None:
@@ -89,6 +95,20 @@ def select_next_work(states, now, idle_cursor=0):
                     kind='timed',
                     session=session,
                     requires_shared_ibkr=False,
+                ),
+                idle_cursor,
+            )
+
+    stock_state = states.get('stock_latest') or LaneState(lane='stock_latest')
+    if stock_lane_due(stock_state, now):
+        session = latest_nyse_session(now)
+        if session is not None:
+            return (
+                WorkItem(
+                    lane='stock_latest',
+                    kind='timed',
+                    session=session,
+                    requires_shared_ibkr=True,
                 ),
                 idle_cursor,
             )

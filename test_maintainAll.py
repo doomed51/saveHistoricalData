@@ -30,6 +30,7 @@ class TestScheduler(unittest.TestCase):
         self.addCleanup(self.store.close)
         self.jobs = {
             'tick_latest': Mock(return_value=JobResult('tick_latest', 'done')),
+            'stock_latest': Mock(return_value=JobResult('stock_latest', 'done')),
         }
 
     def make_scheduler(self, **kwargs):
@@ -102,6 +103,7 @@ class TestScheduler(unittest.TestCase):
         self.jobs['tick_latest'] = Mock(
             return_value=JobResult('tick_latest', 'retry', error='partial')
         )
+        self.store.record_success('stock_latest', NOW, session='2026-10-21')
         current = {'now': NOW}
         scheduler = maintainAll.Scheduler(
             self.store,
@@ -217,6 +219,120 @@ class TestScheduler(unittest.TestCase):
             self.jobs['tick_latest'].call_args.args[0].lane, 'tick_latest'
         )
 
+    def test_tick_then_stock_use_separate_connections(self):
+        connections = MagicMock()
+        shared = MagicMock()
+        connections.get.return_value = shared
+        scheduler = self.make_scheduler(connections=connections)
+
+        tick_work = scheduler.step(NOW)
+
+        self.assertEqual(tick_work.lane, 'tick_latest')
+        self.assertIsNone(self.jobs['tick_latest'].call_args.args[1])
+        connections.get.assert_not_called()
+
+        stock_work = scheduler.step(NOW)
+
+        self.assertEqual(stock_work.lane, 'stock_latest')
+        self.assertIs(self.jobs['stock_latest'].call_args.args[1], shared)
+        connections.get.assert_called_once()
+        self.assertEqual(
+            self.store.get('stock_latest').last_success_session, '2026-10-21'
+        )
+        self.assertEqual(
+            self.store.get('tick_latest').last_success_session, '2026-10-21'
+        )
+
+    def test_tick_retry_backoff_skips_to_stock_then_tick_retries(self):
+        self.jobs['tick_latest'] = Mock(
+            return_value=JobResult('tick_latest', 'retry', error='partial')
+        )
+        connections = MagicMock()
+        connections.get.return_value = MagicMock()
+        scheduler = self.make_scheduler(connections=connections)
+
+        self.assertEqual(scheduler.step(NOW).lane, 'tick_latest')
+        self.assertEqual(scheduler.step(NOW).lane, 'stock_latest')
+        self.assertEqual(self.jobs['tick_latest'].call_count, 1)
+        self.assertEqual(self.jobs['stock_latest'].call_count, 1)
+
+        self.assertEqual(
+            scheduler.step(NOW + datetime.timedelta(minutes=5)).lane,
+            'tick_latest',
+        )
+        self.assertEqual(self.jobs['tick_latest'].call_count, 2)
+        self.assertEqual(self.jobs['stock_latest'].call_count, 1)
+
+    def test_stock_retry_invalidates_shared_connection_and_blocks(self):
+        self.store.record_success('tick_latest', NOW, session='2026-10-21')
+        self.jobs['stock_latest'] = Mock(
+            return_value=JobResult(
+                'stock_latest', 'retry', error='SPX daily bar missing'
+            )
+        )
+        connections = MagicMock()
+        connections.get.return_value = MagicMock()
+        scheduler = self.make_scheduler(connections=connections)
+
+        work = scheduler.step(NOW)
+
+        self.assertEqual(work.lane, 'stock_latest')
+        state = self.store.get('stock_latest')
+        self.assertIsNone(state.last_success_session)
+        self.assertEqual(state.attempt_count, 1)
+        connections.invalidate.assert_called_once()
+        self.assertIsNone(scheduler.step(NOW))
+
+    def test_failed_shared_job_invalidates_connection(self):
+        self.store.record_success('tick_latest', NOW, session='2026-10-21')
+        self.jobs['stock_latest'] = Mock(side_effect=ConnectionError('lost'))
+        connections = MagicMock()
+        connections.get.return_value = MagicMock()
+        scheduler = self.make_scheduler(connections=connections)
+
+        work = scheduler.step(NOW)
+
+        self.assertEqual(work.lane, 'stock_latest')
+        state = self.store.get('stock_latest')
+        self.assertIn('lost', state.last_error)
+        self.assertIsNone(state.last_success_session)
+        connections.invalidate.assert_called_once()
+
+    def test_tick_failure_never_touches_shared_connection(self):
+        self.jobs['tick_latest'] = Mock(side_effect=ConnectionError('tick down'))
+        connections = MagicMock()
+        scheduler = self.make_scheduler(connections=connections)
+
+        scheduler.step(NOW)
+
+        connections.get.assert_not_called()
+        connections.invalidate.assert_not_called()
+
+    def test_timed_stock_unit_has_no_unit_deadline(self):
+        self.store.record_success('tick_latest', NOW, session='2026-10-21')
+        clock = {'now': NOW}
+        seen = []
+
+        def stock_job(work, ibkr, should_yield):
+            clock['now'] = NOW + datetime.timedelta(hours=1)
+            seen.append(should_yield())
+            return JobResult('stock_latest', 'done')
+
+        connections = MagicMock()
+        connections.get.return_value = MagicMock()
+        scheduler = maintainAll.Scheduler(
+            self.store,
+            {'stock_latest': stock_job},
+            connections=connections,
+            clock=lambda: clock['now'],
+            log_dir=self.log_dir,
+        )
+
+        work = scheduler.step(clock['now'])
+
+        self.assertEqual(work.kind, 'timed')
+        self.assertEqual(seen, [False])
+
     def test_status_text_lists_every_lane_with_state(self):
         next_attempt = NOW + datetime.timedelta(minutes=5)
         self.store.record_failure(
@@ -231,6 +347,44 @@ class TestScheduler(unittest.TestCase):
         self.assertIn('2026-10-21', text)
         self.assertIn('boom', text)
         self.assertIn(next_attempt.isoformat(), text)
+
+
+class TestConnectionManager(unittest.TestCase):
+    def test_get_reuses_and_refreshes_after_thirty_minutes(self):
+        first = MagicMock()
+        second = MagicMock()
+        with patch.object(
+            maintainAll.interface_ibkr,
+            'connect_or_raise',
+            side_effect=[first, second],
+        ) as connect, patch.object(
+            maintainAll.time,
+            'monotonic',
+            side_effect=[100.0, 1100.0, 2800.0, 2800.0],
+        ):
+            manager = maintainAll.ConnectionManager(client_id=10)
+            self.assertIs(manager.get(), first)
+            self.assertIs(manager.get(), first)
+            self.assertIs(manager.get(), second)
+
+        first.disconnect.assert_called_once()
+        connect.assert_called_with(clientId=10)
+
+    def test_invalidate_disconnects_and_next_get_reconnects(self):
+        first = MagicMock()
+        second = MagicMock()
+        with patch.object(
+            maintainAll.interface_ibkr,
+            'connect_or_raise',
+            side_effect=[first, second],
+        ):
+            manager = maintainAll.ConnectionManager()
+            self.assertIs(manager.get(), first)
+            manager.invalidate()
+            first.disconnect.assert_called_once()
+            self.assertIs(manager.get(), second)
+            manager.close()
+            second.disconnect.assert_called_once()
 
 
 class TestCli(unittest.TestCase):
@@ -331,6 +485,41 @@ class TestCli(unittest.TestCase):
 
         self.assertEqual(rc, 0)
         self.assertFalse(os.path.exists(self.state_path + '.lock'))
+
+    def test_once_stock_latest_uses_shared_connection(self):
+        called = {}
+
+        def fake_stock_job(work, ibkr, should_yield):
+            called['session'] = work.session
+            called['ibkr'] = ibkr
+            return JobResult('stock_latest', 'done')
+
+        shared = MagicMock()
+        fake_connections = MagicMock()
+        fake_connections.get.return_value = shared
+
+        with patch.object(maintainAll, 'eastern_now', return_value=NOW), \
+             patch.object(maintainAll, 'LOG_DIR', self.log_dir), \
+             patch.object(
+                 maintainAll,
+                 'ConnectionManager',
+                 return_value=fake_connections,
+             ) as manager_cls, \
+             patch.object(
+                 maintainAll,
+                 'default_jobs',
+                 return_value={'stock_latest': fake_stock_job},
+             ):
+            rc = maintainAll.main(
+                ['--once', 'stock_latest', '--state-db', self.state_path]
+            )
+
+        self.assertEqual(rc, 0)
+        manager_cls.assert_called_once()
+        self.assertEqual(called['session'], '2026-10-21')
+        self.assertIs(called['ibkr'], shared)
+        fake_connections.get.assert_called_once()
+        fake_connections.close.assert_called_once()
 
     def test_once_executes_named_lane_under_lock(self):
         called = []

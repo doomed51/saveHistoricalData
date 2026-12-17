@@ -1,10 +1,16 @@
 import contextlib
 import datetime
+import os
+import sqlite3
+import tempfile
 import unittest
 from unittest.mock import MagicMock, patch
 from zoneinfo import ZoneInfo
 
+import pandas as pd
+
 import config
+import getHistoricalData as historical
 import maintenance_jobs as jobs
 
 EASTERN = ZoneInfo('America/New_York')
@@ -95,6 +101,131 @@ class TestTickJobs(unittest.TestCase):
     def test_tick_session_status_is_none_when_missing(self):
         with patch.object(jobs.interface_ticks, 'get_session', return_value=None):
             self.assertIsNone(jobs._tick_session_status(MagicMock(), '2026-10-21'))
+
+
+class TestStockJobs(unittest.TestCase):
+    def test_stock_latest_is_done_when_benchmark_has_session(self):
+        fake_conn = MagicMock()
+        fake_conn.__enter__.return_value = fake_conn
+        fake_ib = MagicMock()
+
+        with patch.object(jobs.historical, 'updateRecords') as update, \
+             patch.object(jobs.db, 'sqlite_connection', return_value=fake_conn), \
+             patch.object(
+                 jobs, '_benchmark_latest_date', return_value='2026-10-21'
+             ), \
+             patch.object(jobs.historical, '_maybe_sync_splits') as splits:
+            result = jobs.run_stock_latest(fake_ib, '2026-10-21')
+
+        self.assertEqual(result.lane, 'stock_latest')
+        self.assertEqual(result.status, 'done')
+        update.assert_called_once_with(ibkr=fake_ib)
+        splits.assert_called_once()
+
+    def test_stock_latest_retries_when_benchmark_is_behind(self):
+        fake_conn = MagicMock()
+        fake_conn.__enter__.return_value = fake_conn
+
+        with patch.object(jobs.historical, 'updateRecords'), \
+             patch.object(jobs.db, 'sqlite_connection', return_value=fake_conn), \
+             patch.object(
+                 jobs, '_benchmark_latest_date', return_value='2026-10-20'
+             ), \
+             patch.object(jobs.historical, '_maybe_sync_splits') as splits:
+            result = jobs.run_stock_latest(MagicMock(), '2026-10-21')
+
+        self.assertEqual(result.status, 'retry')
+        self.assertIn('SPX', result.error)
+        self.assertIn('2026-10-21', result.error)
+        splits.assert_not_called()
+
+    def test_stock_latest_retries_when_benchmark_is_missing(self):
+        fake_conn = MagicMock()
+        fake_conn.__enter__.return_value = fake_conn
+
+        with patch.object(jobs.historical, 'updateRecords'), \
+             patch.object(jobs.db, 'sqlite_connection', return_value=fake_conn), \
+             patch.object(jobs, '_benchmark_latest_date', return_value=None), \
+             patch.object(jobs.historical, '_maybe_sync_splits') as splits:
+            result = jobs.run_stock_latest(MagicMock(), '2026-10-21')
+
+        self.assertEqual(result.status, 'retry')
+        splits.assert_not_called()
+
+    def test_benchmark_latest_date_reads_max_date_from_index_table(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, 'stock.db')
+            conn = sqlite3.connect(path)
+            try:
+                conn.execute(
+                    'CREATE TABLE "SPX_index_1day" (date TEXT, close REAL)'
+                )
+                conn.executemany(
+                    'INSERT INTO "SPX_index_1day" VALUES (?, ?)',
+                    [
+                        ('2026-10-20 00:00:00', 1.0),
+                        ('2026-10-21 00:00:00', 2.0),
+                    ],
+                )
+                conn.commit()
+                self.assertEqual(
+                    jobs._benchmark_latest_date(conn), '2026-10-21'
+                )
+                self.assertIsNone(
+                    jobs._benchmark_latest_date(conn, symbol='MISSING')
+                )
+            finally:
+                conn.close()
+
+
+class TestUpdateRecordsConnection(unittest.TestCase):
+    def _stale_equity_setup(self):
+        records = pd.DataFrame([{'symbol': 'SPX', 'daysSinceLastUpdate': 2}])
+        watchlist = pd.DataFrame({'symbol': ['SPX']})
+        conn = MagicMock()
+        conn.__enter__.return_value = conn
+        return records, watchlist, conn
+
+    def test_update_records_uses_supplied_connection_without_disconnect(self):
+        records, watchlist, conn = self._stale_equity_setup()
+        fake = MagicMock()
+
+        with patch.object(
+            historical.pd, 'read_csv', return_value=watchlist
+        ), patch.object(
+            historical.db, 'sqlite_connection', return_value=conn
+        ), patch.object(
+            historical.db, 'getRecords', return_value=records
+        ), patch.object(
+            historical.ib, 'setupConnection'
+        ) as setup, patch.object(
+            historical, 'updateRecordHistory'
+        ) as update:
+            historical.updateRecords(ibkr=fake)
+
+        setup.assert_not_called()
+        fake.disconnect.assert_not_called()
+        update.assert_called_once()
+
+    def test_update_records_connects_and_disconnects_when_none(self):
+        records, watchlist, conn = self._stale_equity_setup()
+        fake = MagicMock()
+
+        with patch.object(
+            historical.pd, 'read_csv', return_value=watchlist
+        ), patch.object(
+            historical.db, 'sqlite_connection', return_value=conn
+        ), patch.object(
+            historical.db, 'getRecords', return_value=records
+        ), patch.object(
+            historical.ib, 'setupConnection', return_value=fake
+        ) as setup, patch.object(
+            historical, 'updateRecordHistory'
+        ):
+            historical.updateRecords()
+
+        setup.assert_called_once()
+        fake.disconnect.assert_called_once()
 
 
 if __name__ == '__main__':

@@ -9,6 +9,7 @@ from maintenance_schedule import (
     retry_delay,
     retry_ready,
     select_next_work,
+    stock_lane_due,
     tick_lane_due,
 )
 
@@ -111,6 +112,28 @@ class TestDuePredicates(unittest.TestCase):
 
 
 class TestSelection(unittest.TestCase):
+    def test_stock_due_on_latest_session_after_1715(self):
+        now = datetime.datetime(2026, 10, 21, 17, 15, tzinfo=EASTERN)
+        state = LaneState(lane='stock_latest', last_success_session='2026-10-20')
+        self.assertTrue(stock_lane_due(state, now))
+
+    def test_stock_not_due_before_first_attempt_time_or_after_success(self):
+        before = datetime.datetime(2026, 10, 21, 17, 14, tzinfo=EASTERN)
+        state = LaneState(lane='stock_latest', last_success_session='2026-10-20')
+        self.assertFalse(stock_lane_due(state, before))
+
+        after = datetime.datetime(2026, 10, 21, 18, 0, tzinfo=EASTERN)
+        state = LaneState(lane='stock_latest', last_success_session='2026-10-21')
+        self.assertFalse(stock_lane_due(state, after))
+
+    def test_stock_backoff_blocks_due_lane(self):
+        now = datetime.datetime(2026, 10, 21, 17, 15, tzinfo=EASTERN)
+        state = LaneState(
+            lane='stock_latest',
+            next_attempt_at=(now + datetime.timedelta(minutes=5)).isoformat(),
+        )
+        self.assertFalse(stock_lane_due(state, now))
+
     def test_selects_tick_latest_with_due_session(self):
         now = datetime.datetime(2026, 10, 21, 17, 15, tzinfo=EASTERN)
         work, cursor = select_next_work({'tick_latest': LaneState(lane='tick_latest')}, now)
@@ -120,12 +143,68 @@ class TestSelection(unittest.TestCase):
         self.assertFalse(work.requires_shared_ibkr)
         self.assertEqual(cursor, 0)
 
-    def test_no_work_when_tick_latest_succeeded(self):
+    def test_tick_latest_is_selected_before_stock_latest(self):
+        now = datetime.datetime(2026, 10, 21, 17, 15, tzinfo=EASTERN)
+        states = {
+            'tick_latest': LaneState(lane='tick_latest'),
+            'stock_latest': LaneState(lane='stock_latest'),
+        }
+        work, _ = select_next_work(states, now)
+        self.assertEqual(work.lane, 'tick_latest')
+
+    def test_stock_latest_is_selected_after_tick_success_for_session(self):
+        now = datetime.datetime(2026, 10, 21, 17, 15, tzinfo=EASTERN)
+        states = {
+            'tick_latest': LaneState(
+                lane='tick_latest', last_success_session='2026-10-21'
+            ),
+            'stock_latest': LaneState(lane='stock_latest'),
+        }
+        work, _ = select_next_work(states, now)
+        self.assertEqual(work.lane, 'stock_latest')
+        self.assertEqual(work.session, '2026-10-21')
+        self.assertTrue(work.requires_shared_ibkr)
+
+    def test_tick_backoff_skips_to_stock_latest(self):
+        now = datetime.datetime(2026, 10, 21, 17, 15, tzinfo=EASTERN)
+        states = {
+            'tick_latest': LaneState(
+                lane='tick_latest',
+                next_attempt_at=(now + datetime.timedelta(minutes=5)).isoformat(),
+            ),
+            'stock_latest': LaneState(lane='stock_latest'),
+        }
+        work, _ = select_next_work(states, now)
+        self.assertEqual(work.lane, 'stock_latest')
+
+    def test_both_daily_lanes_due_are_not_gated_by_each_other(self):
+        now = datetime.datetime(2026, 10, 21, 17, 15, tzinfo=EASTERN)
+        self.assertTrue(tick_lane_due(LaneState(lane='tick_latest'), now))
+        self.assertTrue(stock_lane_due(LaneState(lane='stock_latest'), now))
+
+    def test_no_work_when_both_daily_lanes_succeeded(self):
         now = datetime.datetime(2026, 10, 21, 18, 0, tzinfo=EASTERN)
         states = {
             'tick_latest': LaneState(
                 lane='tick_latest', last_success_session='2026-10-21'
-            )
+            ),
+            'stock_latest': LaneState(
+                lane='stock_latest', last_success_session='2026-10-21'
+            ),
+        }
+        work, _ = select_next_work(states, now)
+        self.assertIsNone(work)
+
+    def test_stock_backoff_skips_to_no_lower_work(self):
+        now = datetime.datetime(2026, 10, 21, 17, 15, tzinfo=EASTERN)
+        states = {
+            'tick_latest': LaneState(
+                lane='tick_latest', last_success_session='2026-10-21'
+            ),
+            'stock_latest': LaneState(
+                lane='stock_latest',
+                next_attempt_at=(now + datetime.timedelta(minutes=5)).isoformat(),
+            ),
         }
         work, _ = select_next_work(states, now)
         self.assertIsNone(work)

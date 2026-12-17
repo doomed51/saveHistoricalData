@@ -3,6 +3,8 @@
 import dataclasses
 
 import config
+import getHistoricalData as historical
+import interface_localDB as db
 import interface_ticks
 import maintainSPXTicks as tick
 from maintenance_schedule import EASTERN, latest_nyse_session
@@ -21,6 +23,39 @@ def _tick_session_status(conn, session):
     if stored is None:
         return None
     return stored.get('status')
+
+
+def _benchmark_latest_date(conn, symbol='SPX', interval='1day'):
+    tablename = '%s_index_%s' % (symbol, interval)
+    quoted = tablename.replace('"', '""')
+    try:
+        row = conn.execute(
+            'SELECT MAX(date) FROM "%s"' % quoted
+        ).fetchone()
+    except Exception:
+        return None
+    if row is None or row[0] is None:
+        return None
+    value = str(row[0])
+    return value[:10] or None
+
+
+def run_stock_latest(ibkr, session, now=None):
+    historical.updateRecords(ibkr=ibkr)
+    with db.sqlite_connection(config.dbname_stock) as conn:
+        latest = _benchmark_latest_date(conn)
+    if latest is None or latest < session:
+        return JobResult(
+            lane='stock_latest',
+            status='retry',
+            error='SPX daily bar missing for %s' % session,
+        )
+    historical._maybe_sync_splits()
+    return JobResult(
+        lane='stock_latest',
+        status='done',
+        detail={'session': session, 'benchmark_date': latest},
+    )
 
 
 def run_tick_latest(now, session=None):
