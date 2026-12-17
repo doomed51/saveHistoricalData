@@ -3,7 +3,6 @@
 import argparse
 import contextlib
 import datetime
-import logging
 import os
 import signal
 import sqlite3
@@ -422,12 +421,6 @@ class Scheduler:
 
 @contextlib.contextmanager
 def _scheduler_logging():
-    loggers = [
-        logging.getLogger(name) for name in _CONFIGURED_LOGGERS
-    ]
-    previous_handlers = {
-        id(logger): list(logger.handlers) for logger in loggers
-    }
     app_logging.configure(
         os.path.join(LOG_DIR, 'maintain_all.log'),
         *_CONFIGURED_LOGGERS,
@@ -435,20 +428,7 @@ def _scheduler_logging():
     try:
         yield
     finally:
-        installed = []
-        for logger in loggers:
-            old_handlers = previous_handlers[id(logger)]
-            for handler in list(logger.handlers):
-                if any(handler is old for old in old_handlers):
-                    continue
-                logger.removeHandler(handler)
-                if not any(handler is seen for seen in installed):
-                    installed.append(handler)
-        for handler in installed:
-            try:
-                handler.close()
-            except Exception:
-                pass
+        app_logging._close_owned_handlers()
 
 
 def _emit_started(command, lane, state_path):

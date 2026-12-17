@@ -1437,6 +1437,49 @@ class TestCli(unittest.TestCase):
             'scheduler.stopped',
         ])
 
+    def test_once_preserves_unrelated_handlers_added_during_run(self):
+        unrelated = logging.NullHandler()
+
+        def fake_lane(work, ibkr, should_yield):
+            logging.getLogger('maintain_all').addHandler(unrelated)
+            return LaneResult('tick_latest', 'done')
+
+        logger = logging.getLogger('maintain_all')
+        self.addCleanup(logger.removeHandler, unrelated)
+        with patch.object(maintainAll, 'eastern_now', return_value=NOW), \
+             patch.object(maintainAll, 'LOG_DIR', self.log_dir), \
+             patch.object(
+                 maintainAll,
+                 'default_runners',
+                 return_value={'tick_latest': fake_lane},
+             ):
+            rc, _ = self._run_main(
+                ['--once', 'tick_latest', '--state-db', self.state_path]
+            )
+
+        self.assertEqual(rc, 0)
+        self.assertIn(unrelated, logger.handlers)
+
+    def test_once_closes_log_handlers_so_log_file_is_not_locked(self):
+        def fake_lane(work, ibkr, should_yield):
+            return LaneResult('tick_latest', 'done')
+
+        with patch.object(maintainAll, 'eastern_now', return_value=NOW), \
+             patch.object(maintainAll, 'LOG_DIR', self.log_dir), \
+             patch.object(
+                 maintainAll,
+                 'default_runners',
+                 return_value={'tick_latest': fake_lane},
+             ):
+            rc, _ = self._run_main(
+                ['--once', 'tick_latest', '--state-db', self.state_path]
+            )
+
+        self.assertEqual(rc, 0)
+        log_path = os.path.join(self.log_dir, 'maintain_all.log')
+        os.remove(log_path)
+        self.assertFalse(os.path.exists(log_path))
+
     def test_once_stock_latest_uses_shared_connection(self):
         called = {}
 

@@ -449,15 +449,21 @@ class AppLoggingContractTests(unittest.TestCase):
         )
         self.assertFalse(hasattr(app_logging, 'debug'))
 
-    def test_configure_accepts_a_single_iterable_of_logger_names(self):
-        app_logging.configure(self.log_path, ['maintain_all', 'spx_ticks'])
+    def test_configure_requires_separate_non_empty_string_logger_names(self):
+        invalid_calls = (
+            (),
+            (['maintain_all', 'spx_ticks'],),
+            ('',),
+            ('maintain_all', 7),
+            (None,),
+        )
+        for logger_names in invalid_calls:
+            with self.subTest(logger_names=logger_names):
+                with self.assertRaises(ValueError):
+                    app_logging.configure(self.log_path, *logger_names)
 
-        self.assertEqual(
-            len(logging.getLogger('maintain_all').handlers), 2
-        )
-        self.assertEqual(
-            len(logging.getLogger('spx_ticks').handlers), 2
-        )
+        self.assertEqual(logging.getLogger('maintain_all').handlers, [])
+        self.assertEqual(logging.getLogger('spx_ticks').handlers, [])
 
     def test_logging_failure_does_not_propagate_or_hide_exception(self):
         class FailingHandler(logging.Handler):
