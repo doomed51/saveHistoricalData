@@ -1,5 +1,7 @@
 import contextlib
 import datetime
+import json
+import logging
 import os
 import sqlite3
 import tempfile
@@ -9,12 +11,47 @@ from zoneinfo import ZoneInfo
 
 import pandas as pd
 
+import app_logging
 import config
 import getHistoricalData as historical
 import maintenance_runners as runners
 
 EASTERN = ZoneInfo('America/New_York')
 NOW = datetime.datetime(2026, 10, 21, 17, 15, tzinfo=EASTERN)
+
+
+class TickLoggingMixin:
+    def setUp(self):
+        super().setUp()
+        self._log_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self._log_dir.cleanup)
+        self.log_directory = os.path.join(self._log_dir.name, 'logs')
+        self.log_path = os.path.join(self.log_directory, 'spx_ticks.log')
+        directory = patch.object(
+            runners.tick, 'LOG_DIRECTORY', self.log_directory
+        )
+        directory.start()
+        self.addCleanup(directory.stop)
+        self.addCleanup(self._reset_tick_logging)
+        app_logging.configure(self.log_path, runners.tick.LOGGER_NAME)
+
+    @staticmethod
+    def _reset_tick_logging():
+        logger = logging.getLogger(runners.tick.LOGGER_NAME)
+        for handler in list(logger.handlers):
+            handler.close()
+            logger.removeHandler(handler)
+        logger.setLevel(logging.NOTSET)
+        logger.propagate = True
+
+    def _records(self):
+        if not os.path.exists(self.log_path):
+            return []
+        with open(self.log_path, encoding='utf-8') as handle:
+            return [json.loads(line) for line in handle if line.strip()]
+
+    def _tick_handlers(self):
+        return list(logging.getLogger(runners.tick.LOGGER_NAME).handlers)
 
 
 @contextlib.contextmanager
@@ -24,11 +61,11 @@ def tick_resources():
     resource.__exit__.return_value = False
     with patch.object(
         runners.tick, '_write_resources', return_value=resource
-    ) as resources, patch.object(runners.tick, 'configure_logging'):
+    ) as resources:
         yield resources
 
 
-class TestTickLatest(unittest.TestCase):
+class TestTickLatest(TickLoggingMixin, unittest.TestCase):
     def test_tick_latest_is_done_when_target_session_is_complete(self):
         with tick_resources() as resources, \
              patch.object(runners.tick, 'run_daily', return_value={'processed': 1}), \
@@ -86,20 +123,63 @@ class TestTickLatest(unittest.TestCase):
         self.assertEqual(status.call_args.args[1], '2026-10-20')
         resources.assert_called_once_with(config.dbname_ticks)
 
-    def test_tick_latest_configures_tick_module_logging(self):
-        resource = MagicMock()
-        resource.__enter__.return_value = (MagicMock(), MagicMock(), MagicMock())
-        resource.__exit__.return_value = False
-        with patch.object(runners.tick, 'configure_logging') as configure, \
-             patch.object(runners.tick, '_write_resources', return_value=resource), \
-             patch.object(runners.tick, 'run_daily', return_value={'processed': 1}), \
+    def test_tick_latest_emits_run_completed_with_summary_fields(self):
+        summary = {
+            'job': 'daily',
+            'start_date': '2026-10-15',
+            'end_date': '2026-10-21',
+            'processed': 3,
+            'skipped': 1,
+            'stopped_early': False,
+            'status_counts': {'complete': 3},
+        }
+        with tick_resources(), \
+             patch.object(runners.tick, 'run_daily', return_value=summary), \
              patch.object(runners, '_tick_session_status', return_value='complete'):
             result = runners.run_tick_latest(NOW)
 
         self.assertEqual(result.status, 'done')
-        configure.assert_called_once_with(
-            now_et=datetime.datetime(2026, 10, 21, 17, 15)
-        )
+        records = [
+            record
+            for record in self._records()
+            if record['event'] == 'tick.run_completed'
+        ]
+        self.assertEqual(len(records), 1)
+        record = records[0]
+        self.assertEqual(record['level'], 'INFO')
+        self.assertEqual(record['command'], 'daily')
+        for key in (
+            'start_date', 'end_date', 'processed', 'skipped',
+            'stopped_early', 'status_counts',
+        ):
+            self.assertEqual(record[key], summary[key])
+
+    def test_tick_latest_does_not_reconfigure_tick_logging(self):
+        handlers = self._tick_handlers()
+        with tick_resources(), \
+             patch.object(
+                 runners.tick, 'run_daily', return_value={'processed': 1}
+             ), \
+             patch.object(runners, '_tick_session_status', return_value='complete'):
+            result = runners.run_tick_latest(NOW)
+
+        self.assertEqual(result.status, 'done')
+        self.assertEqual(self._tick_handlers(), handlers)
+        self.assertEqual(os.listdir(self.log_directory), ['spx_ticks.log'])
+        records = [
+            record
+            for record in self._records()
+            if record['event'] == 'tick.run_completed'
+        ]
+        self.assertEqual(len(records), 1)
+        record = records[0]
+        self.assertEqual(record['command'], 'daily')
+        self.assertEqual(record['processed'], 1)
+        self.assertEqual(record['skipped'], 0)
+        self.assertFalse(record['stopped_early'])
+        self.assertEqual(record['status_counts'], {})
+        self.assertIn('start_date', record)
+        self.assertIn('end_date', record)
 
     def test_tick_latest_reports_progress_when_yielded(self):
         should_yield = lambda: True
@@ -366,8 +446,9 @@ class TestUpdateRecordsConnection(unittest.TestCase):
         get_bars.assert_not_called()
 
 
-class TestFuturesWeeklyAndTermStructure(unittest.TestCase):
+class TestFuturesWeeklyAndTermStructure(TickLoggingMixin, unittest.TestCase):
     def setUp(self):
+        super().setUp()
         runners.reset_runner_cache()
         self.addCleanup(runners.reset_runner_cache)
         self.conn_ctx = MagicMock()
@@ -566,8 +647,6 @@ class TestFuturesWeeklyAndTermStructure(unittest.TestCase):
 
     def test_tick_backfill_passes_runtime_budget_and_range(self):
         with patch.object(
-            runners.tick, 'configure_logging'
-        ) as configure, patch.object(
             runners.tick, '_write_resources'
         ) as resources, patch.object(
             runners.tick, 'run_backfill', return_value={'processed': 2}
@@ -584,25 +663,83 @@ class TestFuturesWeeklyAndTermStructure(unittest.TestCase):
         self.assertEqual(result.lane, 'tick_backfill')
         self.assertEqual(result.status, 'progress')
         resources.assert_called_once_with(config.dbname_ticks)
-        configure.assert_called_once_with(
-            now_et=datetime.datetime(2026, 10, 21, 17, 15)
-        )
         self.assertEqual(backfill.call_args.args[3], '2023-10-21')
         self.assertEqual(backfill.call_args.args[4], '2026-10-21')
         self.assertEqual(backfill.call_args.kwargs['max_runtime_minutes'], 15.0)
         self.assertIsNone(backfill.call_args.kwargs['should_yield'])
 
+    def test_tick_backfill_emits_run_completed_with_summary_fields(self):
+        summary = {
+            'job': 'backfill',
+            'start_date': '2023-10-21',
+            'end_date': '2026-10-21',
+            'processed': 2,
+            'skipped': 4,
+            'stopped_early': True,
+            'status_counts': {'complete': 1, 'failed': 1},
+        }
+        resource = MagicMock()
+        resource.__enter__.return_value = (MagicMock(), MagicMock(), MagicMock())
+        resource.__exit__.return_value = False
+        with patch.object(
+            runners.tick, '_write_resources', return_value=resource
+        ), patch.object(
+            runners.tick, 'run_backfill', return_value=summary
+        ):
+            result = runners.run_tick_backfill_unit(15.0, NOW)
+
+        self.assertEqual(result.lane, 'tick_backfill')
+        self.assertEqual(result.status, 'retry')
+        records = [
+            record
+            for record in self._records()
+            if record['event'] == 'tick.run_completed'
+        ]
+        self.assertEqual(len(records), 1)
+        record = records[0]
+        self.assertEqual(record['level'], 'INFO')
+        self.assertEqual(record['command'], 'backfill')
+        for key in (
+            'start_date', 'end_date', 'processed', 'skipped',
+            'stopped_early', 'status_counts',
+        ):
+            self.assertEqual(record[key], summary[key])
+
+    def test_tick_backfill_does_not_reconfigure_tick_logging(self):
+        handlers = self._tick_handlers()
+        with tick_resources(), \
+             patch.object(
+                 runners.tick, 'run_backfill', return_value={'processed': 0}
+             ):
+            result = runners.run_tick_backfill_unit(15.0, NOW)
+
+        self.assertEqual(result.status, 'done')
+        self.assertEqual(self._tick_handlers(), handlers)
+        self.assertEqual(os.listdir(self.log_directory), ['spx_ticks.log'])
+        records = [
+            record
+            for record in self._records()
+            if record['event'] == 'tick.run_completed'
+        ]
+        self.assertEqual(len(records), 1)
+        record = records[0]
+        self.assertEqual(record['command'], 'backfill')
+        self.assertEqual(record['processed'], 0)
+        self.assertEqual(record['skipped'], 0)
+        self.assertFalse(record['stopped_early'])
+        self.assertEqual(record['status_counts'], {})
+        self.assertEqual(record['start_date'], '2023-10-21')
+        self.assertEqual(record['end_date'], '2026-10-21')
+
     def test_tick_backfill_reports_done_when_no_sessions_processed(self):
         resource = MagicMock()
         resource.__enter__.return_value = (MagicMock(), MagicMock(), MagicMock())
         resource.__exit__.return_value = False
-        with patch.object(runners.tick, 'configure_logging'), \
-             patch.object(
-                 runners.tick, '_write_resources', return_value=resource
-             ), \
-             patch.object(
-                 runners.tick, 'run_backfill', return_value={'processed': 0}
-             ):
+        with patch.object(
+            runners.tick, '_write_resources', return_value=resource
+        ), patch.object(
+            runners.tick, 'run_backfill', return_value={'processed': 0}
+        ):
             result = runners.run_tick_backfill_unit(15.0, NOW)
 
         self.assertEqual(result.status, 'done')
@@ -611,15 +748,13 @@ class TestFuturesWeeklyAndTermStructure(unittest.TestCase):
         resource = MagicMock()
         resource.__enter__.return_value = (MagicMock(), MagicMock(), MagicMock())
         resource.__exit__.return_value = False
-        with patch.object(runners.tick, 'configure_logging'), \
-             patch.object(
-                 runners.tick, '_write_resources', return_value=resource
-             ), \
-             patch.object(
-                 runners.tick,
-                 'run_backfill',
-                 return_value={'processed': 0, 'stopped_early': True},
-             ):
+        with patch.object(
+            runners.tick, '_write_resources', return_value=resource
+        ), patch.object(
+            runners.tick,
+            'run_backfill',
+            return_value={'processed': 0, 'stopped_early': True},
+        ):
             result = runners.run_tick_backfill_unit(15.0, NOW)
 
         self.assertEqual(result.status, 'progress')
@@ -628,19 +763,17 @@ class TestFuturesWeeklyAndTermStructure(unittest.TestCase):
         resource = MagicMock()
         resource.__enter__.return_value = (MagicMock(), MagicMock(), MagicMock())
         resource.__exit__.return_value = False
-        with patch.object(runners.tick, 'configure_logging'), \
-             patch.object(
-                 runners.tick, '_write_resources', return_value=resource
-             ), \
-             patch.object(
-                 runners.tick,
-                 'run_backfill',
-                 return_value={
-                     'processed': 1,
-                     'stopped_early': False,
-                     'status_counts': {'failed': 1},
-                 },
-             ):
+        with patch.object(
+            runners.tick, '_write_resources', return_value=resource
+        ), patch.object(
+            runners.tick,
+            'run_backfill',
+            return_value={
+                'processed': 1,
+                'stopped_early': False,
+                'status_counts': {'failed': 1},
+            },
+        ):
             result = runners.run_tick_backfill_unit(15.0, NOW)
 
         self.assertEqual(result.status, 'retry')
@@ -651,13 +784,11 @@ class TestFuturesWeeklyAndTermStructure(unittest.TestCase):
         resource = MagicMock()
         resource.__enter__.return_value = (MagicMock(), MagicMock(), MagicMock())
         resource.__exit__.return_value = False
-        with patch.object(runners.tick, 'configure_logging'), \
-             patch.object(
-                 runners.tick, '_write_resources', return_value=resource
-             ), \
-             patch.object(
-                 runners.tick, 'run_backfill', return_value={'processed': 1}
-             ) as backfill:
+        with patch.object(
+            runners.tick, '_write_resources', return_value=resource
+        ), patch.object(
+            runners.tick, 'run_backfill', return_value={'processed': 1}
+        ) as backfill:
             runners.run_tick_backfill_unit(
                 15.0, NOW, should_yield=should_yield
             )
