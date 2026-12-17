@@ -404,7 +404,7 @@ class Scheduler:
                 work,
                 completed_at,
                 result.error or 'retry',
-                error_type='retry',
+                error_type=type(result).__name__,
                 duration_ms=duration_ms,
             )
         else:
@@ -414,7 +414,7 @@ class Scheduler:
                 work,
                 completed_at,
                 'unknown lane status: %s' % result.status,
-                error_type='unknown_status',
+                error_type=type(result).__name__,
                 duration_ms=duration_ms,
             )
 
@@ -455,6 +455,22 @@ def _emit_stopped(command, stop_reason, started_at):
         command=command,
         stop_reason=stop_reason,
         uptime_ms=_elapsed_ms(started_at),
+    )
+
+
+def _emit_unexpected_failure(command, exc, started):
+    if started:
+        event = 'scheduler.run_failed'
+        message = 'scheduler run failed'
+    else:
+        event = 'scheduler.startup_failed'
+        message = 'scheduler startup failed'
+    app_logging.error(
+        LOGGER_NAME,
+        event,
+        message,
+        exception=exc,
+        command=command,
     )
 
 
@@ -548,24 +564,12 @@ def main(argv=None):
                     )
                 return 0
             except (RuntimeError, OSError, sqlite3.Error) as exc:
-                app_logging.error(
-                    LOGGER_NAME,
-                    'scheduler.startup_failed',
-                    'scheduler startup failed',
-                    exception=exc,
-                    command=command,
-                )
+                _emit_unexpected_failure(command, exc, started)
                 return 1
     except KeyboardInterrupt:
         return 0
     except (RuntimeError, OSError, sqlite3.Error) as exc:
-        app_logging.error(
-            LOGGER_NAME,
-            'scheduler.startup_failed',
-            'scheduler startup failed',
-            exception=exc,
-            command=command,
-        )
+        _emit_unexpected_failure(command, exc, started)
         return 1
     return 0
 

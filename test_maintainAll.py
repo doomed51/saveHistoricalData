@@ -86,7 +86,7 @@ class TestScheduler(unittest.TestCase):
         )
         self.assertEqual(self.runners['tick_latest'].call_count, 1)
 
-    def test_system_exit_from_job_is_contained_as_retry(self):
+    def test_system_exit_from_lane_is_contained_as_retry(self):
         self.runners['tick_latest'] = Mock(side_effect=SystemExit(1))
         scheduler = self.make_scheduler()
 
@@ -213,7 +213,7 @@ class TestScheduler(unittest.TestCase):
     def test_stop_flag_makes_should_yield_true(self):
         seen = []
 
-        def fake_job(work, ibkr, should_yield):
+        def fake_lane(work, ibkr, should_yield):
             seen.append(should_yield())
             return LaneResult('tick_latest', 'done')
 
@@ -221,7 +221,7 @@ class TestScheduler(unittest.TestCase):
         stop.set()
         scheduler = maintainAll.Scheduler(
             self.store,
-            {'tick_latest': fake_job},
+            {'tick_latest': fake_lane},
             clock=lambda: NOW,
             stop=stop,
             log_dir=self.log_dir,
@@ -232,13 +232,13 @@ class TestScheduler(unittest.TestCase):
         self.assertEqual(seen, [True])
 
     def test_per_lane_log_captures_stdout(self):
-        def fake_job(work, ibkr, should_yield):
+        def fake_lane(work, ibkr, should_yield):
             print('hello from tick latest')
             return LaneResult('tick_latest', 'done')
 
         scheduler = maintainAll.Scheduler(
             self.store,
-            {'tick_latest': fake_job},
+            {'tick_latest': fake_lane},
             clock=lambda: NOW,
             log_dir=self.log_dir,
         )
@@ -328,7 +328,7 @@ class TestScheduler(unittest.TestCase):
         connections.invalidate.assert_called_once()
         self.assertIsNone(scheduler.step(NOW))
 
-    def test_failed_shared_job_invalidates_connection(self):
+    def test_failed_shared_lane_invalidates_connection(self):
         self.store.record_success('tick_latest', NOW, session='2026-10-21')
         self.runners['stock_latest'] = Mock(side_effect=ConnectionError('lost'))
         connections = MagicMock()
@@ -503,7 +503,7 @@ class TestScheduler(unittest.TestCase):
         clock = {'now': NOW}
         seen = []
 
-        def stock_job(work, ibkr, should_yield):
+        def stock_runner(work, ibkr, should_yield):
             clock['now'] = NOW + datetime.timedelta(hours=1)
             seen.append(should_yield())
             return LaneResult('stock_latest', 'done')
@@ -512,7 +512,7 @@ class TestScheduler(unittest.TestCase):
         connections.get.return_value = MagicMock()
         scheduler = maintainAll.Scheduler(
             self.store,
-            {'stock_latest': stock_job},
+            {'stock_latest': stock_runner},
             connections=connections,
             clock=lambda: clock['now'],
             log_dir=self.log_dir,
@@ -890,7 +890,7 @@ class TestCli(unittest.TestCase):
     def test_once_emits_lifecycle_records_to_file_and_stderr(self):
         clock = {'monotonic': 100.0}
 
-        def fake_job(work, ibkr, should_yield):
+        def fake_lane(work, ibkr, should_yield):
             clock['monotonic'] += 0.25
             return LaneResult('tick_latest', 'done')
 
@@ -899,7 +899,7 @@ class TestCli(unittest.TestCase):
              patch.object(
                  maintainAll,
                  'default_runners',
-                 return_value={'tick_latest': fake_job},
+                 return_value={'tick_latest': fake_lane},
              ), patch.object(
                  maintainAll.time,
                  'monotonic',
@@ -935,7 +935,7 @@ class TestCli(unittest.TestCase):
     def test_once_emits_attempt_and_success_with_duration(self):
         clock = {'monotonic': 100.0}
 
-        def fake_job(work, ibkr, should_yield):
+        def fake_lane(work, ibkr, should_yield):
             clock['monotonic'] += 0.25
             return LaneResult('tick_latest', 'done')
 
@@ -944,7 +944,7 @@ class TestCli(unittest.TestCase):
              patch.object(
                  maintainAll,
                  'default_runners',
-                 return_value={'tick_latest': fake_job},
+                 return_value={'tick_latest': fake_lane},
              ), patch.object(
                  maintainAll.time,
                  'monotonic',
@@ -979,7 +979,7 @@ class TestCli(unittest.TestCase):
     def test_once_progress_emits_progress_with_duration(self):
         clock = {'monotonic': 100.0}
 
-        def fake_job(work, ibkr, should_yield):
+        def fake_lane(work, ibkr, should_yield):
             clock['monotonic'] += 0.125
             return LaneResult('tick_latest', 'progress')
 
@@ -988,7 +988,7 @@ class TestCli(unittest.TestCase):
              patch.object(
                  maintainAll,
                  'default_runners',
-                 return_value={'tick_latest': fake_job},
+                 return_value={'tick_latest': fake_lane},
              ), patch.object(
                  maintainAll.time,
                  'monotonic',
@@ -1019,7 +1019,7 @@ class TestCli(unittest.TestCase):
     def test_once_retry_status_emits_warn_retry_with_fields(self):
         clock = {'monotonic': 100.0}
 
-        def fake_job(work, ibkr, should_yield):
+        def fake_lane(work, ibkr, should_yield):
             clock['monotonic'] += 0.5
             return LaneResult(
                 'tick_latest', 'retry', error='partial tick data'
@@ -1030,7 +1030,7 @@ class TestCli(unittest.TestCase):
              patch.object(
                  maintainAll,
                  'default_runners',
-                 return_value={'tick_latest': fake_job},
+                 return_value={'tick_latest': fake_lane},
              ), patch.object(
                  maintainAll.time,
                  'monotonic',
@@ -1059,7 +1059,7 @@ class TestCli(unittest.TestCase):
             retry['next_attempt_at'],
             (NOW + datetime.timedelta(minutes=5)).isoformat(),
         )
-        self.assertEqual(retry['error_type'], 'retry')
+        self.assertEqual(retry['error_type'], 'LaneResult')
         self.assertEqual(retry['error'], 'partial tick data')
         self.assertAlmostEqual(retry['duration_ms'], 500.0, places=3)
         self.assertNotIn('traceback', retry)
@@ -1067,7 +1067,7 @@ class TestCli(unittest.TestCase):
     def test_once_exception_emits_warn_retry_with_exception_type(self):
         clock = {'monotonic': 100.0}
 
-        def fake_job(work, ibkr, should_yield):
+        def fake_lane(work, ibkr, should_yield):
             clock['monotonic'] += 0.2
             raise ConnectionError('TWS down')
 
@@ -1076,7 +1076,7 @@ class TestCli(unittest.TestCase):
              patch.object(
                  maintainAll,
                  'default_runners',
-                 return_value={'tick_latest': fake_job},
+                 return_value={'tick_latest': fake_lane},
              ), patch.object(
                  maintainAll.time,
                  'monotonic',
@@ -1103,10 +1103,10 @@ class TestCli(unittest.TestCase):
         self.assertAlmostEqual(retry['duration_ms'], 200.0, places=3)
         self.assertNotIn('traceback', retry)
 
-    def test_once_unknown_status_emits_warn_retry_with_stable_error_type(
+    def test_once_unknown_status_emits_warn_retry_with_result_error_type(
         self,
     ):
-        def fake_job(work, ibkr, should_yield):
+        def fake_lane(work, ibkr, should_yield):
             return LaneResult('tick_latest', 'mystery')
 
         with patch.object(maintainAll, 'eastern_now', return_value=NOW), \
@@ -1114,7 +1114,7 @@ class TestCli(unittest.TestCase):
              patch.object(
                  maintainAll,
                  'default_runners',
-                 return_value={'tick_latest': fake_job},
+                 return_value={'tick_latest': fake_lane},
              ):
             rc, _ = self._run_main(
                 ['--once', 'tick_latest', '--state-db', self.state_path]
@@ -1124,7 +1124,7 @@ class TestCli(unittest.TestCase):
         retry = self._events(self._records(), 'scheduler.retry')
         self.assertEqual(len(retry), 1)
         self.assertEqual(retry[0]['level'], 'WARN')
-        self.assertEqual(retry[0]['error_type'], 'unknown_status')
+        self.assertEqual(retry[0]['error_type'], 'LaneResult')
         self.assertEqual(
             retry[0]['error'], 'unknown lane status: mystery'
         )
@@ -1134,7 +1134,7 @@ class TestCli(unittest.TestCase):
     def test_once_configures_both_component_loggers_to_scheduler_log(
         self,
     ):
-        def fake_job(work, ibkr, should_yield):
+        def fake_lane(work, ibkr, should_yield):
             app_logging.info(
                 'spx_ticks',
                 'tick.run_completed',
@@ -1149,7 +1149,7 @@ class TestCli(unittest.TestCase):
              patch.object(
                  maintainAll,
                  'default_runners',
-                 return_value={'tick_latest': fake_job},
+                 return_value={'tick_latest': fake_lane},
              ):
             rc, _ = self._run_main(
                 ['--once', 'tick_latest', '--state-db', self.state_path]
@@ -1168,7 +1168,7 @@ class TestCli(unittest.TestCase):
         shared = MagicMock()
         shared.disconnect.side_effect = OSError('socket closed')
 
-        def fake_job(work, ibkr, should_yield):
+        def fake_lane(work, ibkr, should_yield):
             return LaneResult('stock_latest', 'done')
 
         with patch.object(maintainAll, 'eastern_now', return_value=NOW), \
@@ -1176,7 +1176,7 @@ class TestCli(unittest.TestCase):
              patch.object(
                  maintainAll,
                  'default_runners',
-                 return_value={'stock_latest': fake_job},
+                 return_value={'stock_latest': fake_lane},
              ), patch.object(
                  maintainAll.interface_ibkr,
                  'connect_or_raise',
@@ -1197,7 +1197,7 @@ class TestCli(unittest.TestCase):
         self.assertNotIn('traceback', failures[0])
 
     def test_once_captures_printed_lane_output_in_dated_lane_file(self):
-        def fake_job(work, ibkr, should_yield):
+        def fake_lane(work, ibkr, should_yield):
             print('hello from tick latest')
             return LaneResult('tick_latest', 'done')
 
@@ -1206,7 +1206,7 @@ class TestCli(unittest.TestCase):
              patch.object(
                  maintainAll,
                  'default_runners',
-                 return_value={'tick_latest': fake_job},
+                 return_value={'tick_latest': fake_lane},
              ):
             rc, _ = self._run_main(
                 ['--once', 'tick_latest', '--state-db', self.state_path]
@@ -1224,7 +1224,7 @@ class TestCli(unittest.TestCase):
         )
 
     def test_once_returns_zero_and_logs_keyboard_interrupt(self):
-        def fake_job(work, ibkr, should_yield):
+        def fake_lane(work, ibkr, should_yield):
             raise KeyboardInterrupt()
 
         with patch.object(maintainAll, 'eastern_now', return_value=NOW), \
@@ -1232,7 +1232,7 @@ class TestCli(unittest.TestCase):
              patch.object(
                  maintainAll,
                  'default_runners',
-                 return_value={'tick_latest': fake_job},
+                 return_value={'tick_latest': fake_lane},
              ):
             rc, _ = self._run_main(
                 ['--once', 'tick_latest', '--state-db', self.state_path]
@@ -1355,6 +1355,80 @@ class TestCli(unittest.TestCase):
             ['scheduler.startup_failed'],
         )
 
+    def test_once_logs_run_failed_when_failure_happens_after_start(self):
+        class FailingScheduler:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            def run_once(self, lane):
+                raise RuntimeError('mid-run boom')
+
+        with patch.object(maintainAll, 'eastern_now', return_value=NOW), \
+             patch.object(maintainAll, 'LOG_DIR', self.log_dir), \
+             patch.object(maintainAll, 'Scheduler', FailingScheduler), \
+             patch.object(maintainAll, 'default_runners', return_value={}):
+            rc, stderr = self._run_main(
+                ['--once', 'tick_latest', '--state-db', self.state_path]
+            )
+
+        self.assertEqual(rc, 1)
+        self.assertFalse(os.path.exists(self.state_path + '.lock'))
+        records = self._records()
+        self.assertEqual(
+            [record['event'] for record in records],
+            ['scheduler.started', 'scheduler.run_failed'],
+        )
+        failed = records[1]
+        self.assertEqual(failed['level'], 'ERROR')
+        self.assertEqual(failed['command'], 'once')
+        self.assertEqual(failed['error_type'], 'RuntimeError')
+        self.assertEqual(failed['error'], 'mid-run boom')
+        self.assertIn('Traceback', failed['traceback'])
+        self.assertIn('RuntimeError: mid-run boom', failed['traceback'])
+        self.assertEqual(
+            self._events(records, 'scheduler.startup_failed'), []
+        )
+        self.assertEqual(self._events(records, 'scheduler.stopped'), [])
+        stderr_records = self._stderr_records(stderr)
+        self.assertEqual(
+            [record['event'] for record in stderr_records],
+            ['scheduler.started', 'scheduler.run_failed'],
+        )
+
+    def test_run_logs_run_failed_for_database_error_after_start(self):
+        class FailingScheduler:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            def run_forever(self):
+                raise sqlite3.OperationalError('state db unreadable')
+
+        with patch.object(maintainAll, 'LOG_DIR', self.log_dir), \
+             patch.object(maintainAll, 'Scheduler', FailingScheduler), \
+             patch.object(maintainAll, 'default_runners', return_value={}):
+            rc, stderr = self._run_main(
+                ['run', '--state-db', self.state_path]
+            )
+
+        self.assertEqual(rc, 1)
+        self.assertFalse(os.path.exists(self.state_path + '.lock'))
+        records = self._records()
+        self.assertEqual(
+            [record['event'] for record in records],
+            ['scheduler.started', 'scheduler.run_failed'],
+        )
+        failed = records[1]
+        self.assertEqual(failed['level'], 'ERROR')
+        self.assertEqual(failed['command'], 'run')
+        self.assertEqual(failed['error_type'], 'OperationalError')
+        self.assertEqual(failed['error'], 'state db unreadable')
+        self.assertIn(
+            'OperationalError: state db unreadable', failed['traceback']
+        )
+        self.assertEqual(
+            self._events(records, 'scheduler.startup_failed'), []
+        )
+
     def test_run_returns_zero_and_logs_keyboard_interrupt(self):
         class InterruptingScheduler:
             def __init__(self, *args, **kwargs):
@@ -1388,7 +1462,7 @@ class TestCli(unittest.TestCase):
     ):
         clock = {'monotonic': 100.0}
 
-        def fake_job(work, ibkr, should_yield):
+        def fake_lane(work, ibkr, should_yield):
             clock['monotonic'] += 0.1
             return LaneResult('tick_latest', 'done')
 
@@ -1401,7 +1475,7 @@ class TestCli(unittest.TestCase):
              patch.object(
                  maintainAll,
                  'default_runners',
-                 return_value={'tick_latest': fake_job},
+                 return_value={'tick_latest': fake_lane},
              ), patch.object(
                  maintainAll.time,
                  'monotonic',
@@ -1483,7 +1557,7 @@ class TestCli(unittest.TestCase):
     def test_once_stock_latest_uses_shared_connection(self):
         called = {}
 
-        def fake_stock_job(work, ibkr, should_yield):
+        def fake_stock_runner(work, ibkr, should_yield):
             called['session'] = work.session
             called['ibkr'] = ibkr
             return LaneResult('stock_latest', 'done')
@@ -1502,7 +1576,7 @@ class TestCli(unittest.TestCase):
              patch.object(
                  maintainAll,
                  'default_runners',
-                 return_value={'stock_latest': fake_stock_job},
+                 return_value={'stock_latest': fake_stock_runner},
              ):
             rc, _ = self._run_main(
                 ['--once', 'stock_latest', '--state-db', self.state_path]
@@ -1518,14 +1592,14 @@ class TestCli(unittest.TestCase):
     def test_once_executes_named_lane_under_lock(self):
         called = []
 
-        def fake_job(work, ibkr, should_yield):
+        def fake_lane(work, ibkr, should_yield):
             called.append(work.session)
             return LaneResult('tick_latest', 'done')
 
         with patch.object(maintainAll, 'eastern_now', return_value=NOW), \
              patch.object(maintainAll, 'LOG_DIR', self.log_dir), \
              patch.object(
-                 maintainAll, 'default_runners', return_value={'tick_latest': fake_job}
+                 maintainAll, 'default_runners', return_value={'tick_latest': fake_lane}
              ):
             rc, _ = self._run_main(
                 ['--once', 'tick_latest', '--state-db', self.state_path]
