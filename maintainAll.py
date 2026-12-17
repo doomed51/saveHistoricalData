@@ -17,7 +17,7 @@ os.environ['NO_COLOR'] = '1'
 
 import config
 import interface_ibkr
-from maintenance_jobs import run_stock_latest, run_tick_latest
+from maintenance_runners import run_stock_latest, run_tick_latest
 from maintenance_schedule import (
     EASTERN,
     IDLE_LANES,
@@ -116,13 +116,13 @@ def format_status(states):
     return '\n'.join(lines)
 
 
-def default_jobs(clock=eastern_now):
+def default_runners(clock=eastern_now):
     return {
         'tick_latest': lambda work, ibkr, should_yield: run_tick_latest(
-            clock(), work.session
+            clock(), work.session, should_yield=should_yield
         ),
         'stock_latest': lambda work, ibkr, should_yield: run_stock_latest(
-            ibkr, work.session
+            ibkr, work.session, should_yield=should_yield
         ),
     }
 
@@ -131,14 +131,14 @@ class Scheduler:
     def __init__(
         self,
         state_store,
-        jobs,
+        runners,
         connections=None,
         clock=eastern_now,
         stop=None,
         log_dir='logs',
     ):
         self.store = state_store
-        self.jobs = jobs
+        self.runners = runners
         self.connections = connections
         self.clock = clock
         self.stop = stop if stop is not None else threading.Event()
@@ -262,39 +262,41 @@ class Scheduler:
                 used_shared_connection = True
             with open(lane_log_path, 'a', encoding='utf-8') as lane_log, \
                     contextlib.redirect_stdout(lane_log):
-                result = self.jobs[work.lane](work, ibkr, should_yield)
+                result = self.runners[work.lane](work, ibkr, should_yield)
         except KeyboardInterrupt:
             raise
         except BaseException as exc:
+            completed_at = self.clock()
             if used_shared_connection and self.connections is not None:
                 self.connections.invalidate()
             self._record_failure(
-                work, now, str(exc) or exc.__class__.__name__
+                work, completed_at, str(exc) or exc.__class__.__name__
             )
             return
 
+        completed_at = self.clock()
         details = result.detail or None
         if result.status == 'done':
             self.store.record_success(
-                work.lane, now, session=work.session, details=details
+                work.lane, completed_at, session=work.session, details=details
             )
             logger.info(
                 'success lane=%s session=%s', work.lane, work.session
             )
         elif result.status == 'progress':
             self.store.record_success(
-                work.lane, now, session=None, details=details
+                work.lane, completed_at, session=None, details=details
             )
             logger.info('progress lane=%s', work.lane)
         elif result.status == 'retry':
             if used_shared_connection and self.connections is not None:
                 self.connections.invalidate()
-            self._record_failure(work, now, result.error or 'retry')
+            self._record_failure(work, completed_at, result.error or 'retry')
         else:
             if used_shared_connection and self.connections is not None:
                 self.connections.invalidate()
             self._record_failure(
-                work, now, 'unknown job status: %s' % result.status
+                work, completed_at, 'unknown lane status: %s' % result.status
             )
 
 
@@ -377,7 +379,7 @@ def main(argv=None):
                         store.initialize()
                         scheduler = Scheduler(
                             store,
-                            default_jobs(clock),
+                            default_runners(clock),
                             connections=connections,
                             clock=clock,
                             stop=threading.Event(),
@@ -404,7 +406,7 @@ def main(argv=None):
                     store.initialize()
                     scheduler = Scheduler(
                         store,
-                        default_jobs(clock),
+                        default_runners(clock),
                         connections=connections,
                         clock=clock,
                         stop=stop,

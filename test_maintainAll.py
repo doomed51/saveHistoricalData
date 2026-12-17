@@ -10,7 +10,7 @@ from unittest.mock import MagicMock, Mock, patch
 from zoneinfo import ZoneInfo
 
 import maintainAll
-from maintenance_jobs import JobResult
+from maintenance_runners import LaneResult
 from maintenance_state import LANES, StateStore
 from process_lock import process_lock
 
@@ -28,15 +28,15 @@ class TestScheduler(unittest.TestCase):
         self.store = StateStore(self.state_path)
         self.store.initialize()
         self.addCleanup(self.store.close)
-        self.jobs = {
-            'tick_latest': Mock(return_value=JobResult('tick_latest', 'done')),
-            'stock_latest': Mock(return_value=JobResult('stock_latest', 'done')),
+        self.runners = {
+            'tick_latest': Mock(return_value=LaneResult('tick_latest', 'done')),
+            'stock_latest': Mock(return_value=LaneResult('stock_latest', 'done')),
         }
 
     def make_scheduler(self, **kwargs):
         kwargs.setdefault('clock', lambda: NOW)
         kwargs.setdefault('log_dir', self.log_dir)
-        return maintainAll.Scheduler(self.store, self.jobs, **kwargs)
+        return maintainAll.Scheduler(self.store, self.runners, **kwargs)
 
     def test_step_runs_tick_latest_and_records_success(self):
         scheduler = self.make_scheduler()
@@ -48,7 +48,7 @@ class TestScheduler(unittest.TestCase):
         self.assertEqual(state.last_success_session, '2026-10-21')
         self.assertEqual(state.last_attempt_session, '2026-10-21')
         self.assertEqual(state.attempt_count, 0)
-        self.assertEqual(self.jobs['tick_latest'].call_count, 1)
+        self.assertEqual(self.runners['tick_latest'].call_count, 1)
 
     def test_state_survives_reopen_and_catches_up_missed_session(self):
         self.store.record_success(
@@ -61,7 +61,7 @@ class TestScheduler(unittest.TestCase):
         reopened.initialize()
         self.addCleanup(reopened.close)
         scheduler = maintainAll.Scheduler(
-            reopened, self.jobs, clock=lambda: NOW, log_dir=self.log_dir
+            reopened, self.runners, clock=lambda: NOW, log_dir=self.log_dir
         )
 
         work = scheduler.step(NOW)
@@ -70,10 +70,10 @@ class TestScheduler(unittest.TestCase):
         self.assertEqual(
             reopened.get('tick_latest').last_success_session, '2026-10-21'
         )
-        self.assertEqual(self.jobs['tick_latest'].call_count, 1)
+        self.assertEqual(self.runners['tick_latest'].call_count, 1)
 
     def test_system_exit_from_job_is_contained_as_retry(self):
-        self.jobs['tick_latest'] = Mock(side_effect=SystemExit(1))
+        self.runners['tick_latest'] = Mock(side_effect=SystemExit(1))
         scheduler = self.make_scheduler()
 
         work = scheduler.step(NOW)
@@ -89,7 +89,7 @@ class TestScheduler(unittest.TestCase):
         self.assertTrue(state.last_error)
 
     def test_connection_failure_is_contained_as_retry(self):
-        self.jobs['tick_latest'] = Mock(side_effect=ConnectionError('TWS down'))
+        self.runners['tick_latest'] = Mock(side_effect=ConnectionError('TWS down'))
         scheduler = self.make_scheduler()
 
         scheduler.step(NOW)
@@ -100,19 +100,20 @@ class TestScheduler(unittest.TestCase):
         self.assertIsNotNone(state.next_attempt_at)
 
     def test_backoff_sequence_and_not_before_due(self):
-        self.jobs['tick_latest'] = Mock(
-            return_value=JobResult('tick_latest', 'retry', error='partial')
+        self.runners['tick_latest'] = Mock(
+            return_value=LaneResult('tick_latest', 'retry', error='partial')
         )
         self.store.record_success('stock_latest', NOW, session='2026-10-21')
         current = {'now': NOW}
         scheduler = maintainAll.Scheduler(
             self.store,
-            self.jobs,
+            self.runners,
             clock=lambda: current['now'],
             log_dir=self.log_dir,
         )
         t = NOW
         for index, minutes in enumerate((5, 10, 20, 40, 60)):
+            current['now'] = t
             work = scheduler.step(t)
             self.assertEqual(work.lane, 'tick_latest')
             state = self.store.get('tick_latest')
@@ -128,6 +129,7 @@ class TestScheduler(unittest.TestCase):
             self.assertIsNone(scheduler.step(current['now']))
             t = expected_next
 
+        current['now'] = t
         scheduler.step(t)
         state = self.store.get('tick_latest')
         self.assertEqual(state.attempt_count, 6)
@@ -136,17 +138,40 @@ class TestScheduler(unittest.TestCase):
             t + datetime.timedelta(minutes=60),
         )
 
+    def test_failure_backoff_is_measured_from_completion(self):
+        self.store.record_success('stock_latest', NOW, session='2026-10-21')
+        clock = {'now': NOW}
+
+        def slow_failure(work, ibkr, should_yield):
+            clock['now'] = NOW + datetime.timedelta(minutes=7)
+            return LaneResult('tick_latest', 'retry', error='partial')
+
+        scheduler = maintainAll.Scheduler(
+            self.store,
+            {'tick_latest': slow_failure},
+            clock=lambda: clock['now'],
+            log_dir=self.log_dir,
+        )
+
+        scheduler.step(NOW)
+
+        state = self.store.get('tick_latest')
+        self.assertEqual(
+            datetime.datetime.fromisoformat(state.next_attempt_at),
+            NOW + datetime.timedelta(minutes=12),
+        )
+
     def test_retry_failure_then_success_resets_retry_state(self):
-        self.jobs['tick_latest'] = Mock(
-            return_value=JobResult('tick_latest', 'retry', error='partial')
+        self.runners['tick_latest'] = Mock(
+            return_value=LaneResult('tick_latest', 'retry', error='partial')
         )
         scheduler = self.make_scheduler()
         scheduler.step(NOW)
         state = self.store.get('tick_latest')
         self.assertEqual(state.last_error, 'partial')
 
-        self.jobs['tick_latest'] = Mock(
-            return_value=JobResult('tick_latest', 'done')
+        self.runners['tick_latest'] = Mock(
+            return_value=LaneResult('tick_latest', 'done')
         )
         scheduler.step(NOW + datetime.timedelta(minutes=5))
         state = self.store.get('tick_latest')
@@ -156,8 +181,8 @@ class TestScheduler(unittest.TestCase):
         self.assertIsNone(state.next_attempt_at)
 
     def test_progress_result_does_not_advance_the_session(self):
-        self.jobs['tick_latest'] = Mock(
-            return_value=JobResult('tick_latest', 'progress')
+        self.runners['tick_latest'] = Mock(
+            return_value=LaneResult('tick_latest', 'progress')
         )
         scheduler = self.make_scheduler()
 
@@ -173,7 +198,7 @@ class TestScheduler(unittest.TestCase):
 
         def fake_job(work, ibkr, should_yield):
             seen.append(should_yield())
-            return JobResult('tick_latest', 'done')
+            return LaneResult('tick_latest', 'done')
 
         stop = threading.Event()
         stop.set()
@@ -192,7 +217,7 @@ class TestScheduler(unittest.TestCase):
     def test_per_lane_log_captures_stdout(self):
         def fake_job(work, ibkr, should_yield):
             print('hello from tick latest')
-            return JobResult('tick_latest', 'done')
+            return LaneResult('tick_latest', 'done')
 
         scheduler = maintainAll.Scheduler(
             self.store,
@@ -214,9 +239,9 @@ class TestScheduler(unittest.TestCase):
 
         scheduler.run_once('tick_latest')
 
-        self.assertEqual(self.jobs['tick_latest'].call_count, 1)
+        self.assertEqual(self.runners['tick_latest'].call_count, 1)
         self.assertEqual(
-            self.jobs['tick_latest'].call_args.args[0].lane, 'tick_latest'
+            self.runners['tick_latest'].call_args.args[0].lane, 'tick_latest'
         )
 
     def test_tick_then_stock_use_separate_connections(self):
@@ -228,13 +253,13 @@ class TestScheduler(unittest.TestCase):
         tick_work = scheduler.step(NOW)
 
         self.assertEqual(tick_work.lane, 'tick_latest')
-        self.assertIsNone(self.jobs['tick_latest'].call_args.args[1])
+        self.assertIsNone(self.runners['tick_latest'].call_args.args[1])
         connections.get.assert_not_called()
 
         stock_work = scheduler.step(NOW)
 
         self.assertEqual(stock_work.lane, 'stock_latest')
-        self.assertIs(self.jobs['stock_latest'].call_args.args[1], shared)
+        self.assertIs(self.runners['stock_latest'].call_args.args[1], shared)
         connections.get.assert_called_once()
         self.assertEqual(
             self.store.get('stock_latest').last_success_session, '2026-10-21'
@@ -244,8 +269,8 @@ class TestScheduler(unittest.TestCase):
         )
 
     def test_tick_retry_backoff_skips_to_stock_then_tick_retries(self):
-        self.jobs['tick_latest'] = Mock(
-            return_value=JobResult('tick_latest', 'retry', error='partial')
+        self.runners['tick_latest'] = Mock(
+            return_value=LaneResult('tick_latest', 'retry', error='partial')
         )
         connections = MagicMock()
         connections.get.return_value = MagicMock()
@@ -253,20 +278,20 @@ class TestScheduler(unittest.TestCase):
 
         self.assertEqual(scheduler.step(NOW).lane, 'tick_latest')
         self.assertEqual(scheduler.step(NOW).lane, 'stock_latest')
-        self.assertEqual(self.jobs['tick_latest'].call_count, 1)
-        self.assertEqual(self.jobs['stock_latest'].call_count, 1)
+        self.assertEqual(self.runners['tick_latest'].call_count, 1)
+        self.assertEqual(self.runners['stock_latest'].call_count, 1)
 
         self.assertEqual(
             scheduler.step(NOW + datetime.timedelta(minutes=5)).lane,
             'tick_latest',
         )
-        self.assertEqual(self.jobs['tick_latest'].call_count, 2)
-        self.assertEqual(self.jobs['stock_latest'].call_count, 1)
+        self.assertEqual(self.runners['tick_latest'].call_count, 2)
+        self.assertEqual(self.runners['stock_latest'].call_count, 1)
 
     def test_stock_retry_invalidates_shared_connection_and_blocks(self):
         self.store.record_success('tick_latest', NOW, session='2026-10-21')
-        self.jobs['stock_latest'] = Mock(
-            return_value=JobResult(
+        self.runners['stock_latest'] = Mock(
+            return_value=LaneResult(
                 'stock_latest', 'retry', error='SPX daily bar missing'
             )
         )
@@ -285,7 +310,7 @@ class TestScheduler(unittest.TestCase):
 
     def test_failed_shared_job_invalidates_connection(self):
         self.store.record_success('tick_latest', NOW, session='2026-10-21')
-        self.jobs['stock_latest'] = Mock(side_effect=ConnectionError('lost'))
+        self.runners['stock_latest'] = Mock(side_effect=ConnectionError('lost'))
         connections = MagicMock()
         connections.get.return_value = MagicMock()
         scheduler = self.make_scheduler(connections=connections)
@@ -299,7 +324,7 @@ class TestScheduler(unittest.TestCase):
         connections.invalidate.assert_called_once()
 
     def test_tick_failure_never_touches_shared_connection(self):
-        self.jobs['tick_latest'] = Mock(side_effect=ConnectionError('tick down'))
+        self.runners['tick_latest'] = Mock(side_effect=ConnectionError('tick down'))
         connections = MagicMock()
         scheduler = self.make_scheduler(connections=connections)
 
@@ -316,7 +341,7 @@ class TestScheduler(unittest.TestCase):
         def stock_job(work, ibkr, should_yield):
             clock['now'] = NOW + datetime.timedelta(hours=1)
             seen.append(should_yield())
-            return JobResult('stock_latest', 'done')
+            return LaneResult('stock_latest', 'done')
 
         connections = MagicMock()
         connections.get.return_value = MagicMock()
@@ -400,7 +425,7 @@ class TestCli(unittest.TestCase):
         with patch.object(
             maintainAll, 'process_lock', side_effect=AssertionError
         ), patch.object(
-            maintainAll, 'default_jobs', side_effect=AssertionError
+            maintainAll, 'default_runners', side_effect=AssertionError
         ), patch.object(
             maintainAll, 'Scheduler', side_effect=AssertionError
         ), contextlib.redirect_stdout(output):
@@ -431,7 +456,7 @@ class TestCli(unittest.TestCase):
 
         class FakeScheduler:
             def __init__(
-                self, store, jobs, connections=None, clock=None,
+                self, store, runners, connections=None, clock=None,
                 stop=None, log_dir='logs',
             ):
                 captured['stop'] = stop
@@ -445,7 +470,7 @@ class TestCli(unittest.TestCase):
 
         with patch.object(maintainAll, 'LOG_DIR', self.log_dir), \
              patch.object(maintainAll, 'Scheduler', FakeScheduler), \
-             patch.object(maintainAll, 'default_jobs', return_value={}):
+             patch.object(maintainAll, 'default_runners', return_value={}):
             rc = maintainAll.main(
                 ['run', '--state-db', self.state_path]
             )
@@ -461,7 +486,7 @@ class TestCli(unittest.TestCase):
 
     def test_run_returns_one_when_a_second_instance_holds_the_lock(self):
         with patch.object(maintainAll, 'LOG_DIR', self.log_dir), \
-             patch.object(maintainAll, 'default_jobs', return_value={}):
+             patch.object(maintainAll, 'default_runners', return_value={}):
             with process_lock(self.state_path + '.lock'):
                 rc = maintainAll.main(
                     ['run', '--state-db', self.state_path]
@@ -478,7 +503,7 @@ class TestCli(unittest.TestCase):
 
         with patch.object(maintainAll, 'LOG_DIR', self.log_dir), \
              patch.object(maintainAll, 'Scheduler', InterruptingScheduler), \
-             patch.object(maintainAll, 'default_jobs', return_value={}):
+             patch.object(maintainAll, 'default_runners', return_value={}):
             rc = maintainAll.main(
                 ['run', '--state-db', self.state_path]
             )
@@ -492,7 +517,7 @@ class TestCli(unittest.TestCase):
         def fake_stock_job(work, ibkr, should_yield):
             called['session'] = work.session
             called['ibkr'] = ibkr
-            return JobResult('stock_latest', 'done')
+            return LaneResult('stock_latest', 'done')
 
         shared = MagicMock()
         fake_connections = MagicMock()
@@ -507,7 +532,7 @@ class TestCli(unittest.TestCase):
              ) as manager_cls, \
              patch.object(
                  maintainAll,
-                 'default_jobs',
+                 'default_runners',
                  return_value={'stock_latest': fake_stock_job},
              ):
             rc = maintainAll.main(
@@ -526,12 +551,12 @@ class TestCli(unittest.TestCase):
 
         def fake_job(work, ibkr, should_yield):
             called.append(work.session)
-            return JobResult('tick_latest', 'done')
+            return LaneResult('tick_latest', 'done')
 
         with patch.object(maintainAll, 'eastern_now', return_value=NOW), \
              patch.object(maintainAll, 'LOG_DIR', self.log_dir), \
              patch.object(
-                 maintainAll, 'default_jobs', return_value={'tick_latest': fake_job}
+                 maintainAll, 'default_runners', return_value={'tick_latest': fake_job}
              ):
             rc = maintainAll.main(
                 ['--once', 'tick_latest', '--state-db', self.state_path]

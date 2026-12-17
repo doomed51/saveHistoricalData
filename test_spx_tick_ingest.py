@@ -421,6 +421,26 @@ class TestCollectSession(TickCollectorTestCase):
             0,
         )
 
+    def test_should_yield_stops_before_first_request(self):
+        ibkr, state = self._collect(
+            CursorSource(_ticks_to_close(100)),
+            should_yield=lambda: True,
+        )
+
+        self.assertEqual(ibkr.starts, [])
+        self.assertNotEqual(state['status'], 'complete')
+
+    def test_should_yield_stops_before_next_page_request(self):
+        decisions = iter([False, False, True])
+        ibkr, state = self._collect(
+            CursorSource(_ticks_to_close(2501)),
+            should_yield=lambda: next(decisions),
+        )
+
+        self.assertEqual(len(ibkr.starts), 1)
+        self.assertEqual(state['status'], 'in_progress')
+        self.assertEqual(state['tick_count'], 1000)
+
     def test_early_end_is_partial(self):
         early = [
             _et_tick('2026-11-18 09:30:%02d' % second, 100.0 + second)
